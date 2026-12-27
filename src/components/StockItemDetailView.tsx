@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { updateStockItem } from '../services/stockService'
-import type { StockRecord, UpdateStockResult } from '../types/stock'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
+import { deleteStockItem, updateStockItem } from '../services/stockService'
+import type { DeleteStockResult, StockRecord, UpdateStockResult } from '../types/stock'
 import { formatCurrency, formatDateTime, parseDecimal, parseInteger } from '../utils/format'
 import { getStockPriority, STOCK_PRIORITY_META } from '../utils/stockPriority'
 
@@ -8,20 +9,25 @@ type Submission =
   | { state: 'idle' }
   | { state: 'saving' }
   | { state: 'saved' }
+  | { state: 'deleting' }
   | { state: 'error'; message: string }
 
 type StockItemDetailViewProps = {
   record: StockRecord
   onBack: () => void
   onSaved: (record: StockRecord) => void
+  /** El producto fue borrado o dado de baja: ya no debe aparecer en el listado. */
+  onDeleted: (productId: string, mode: 'deleted' | 'deactivated') => void
 }
 
-export function StockItemDetailView({ record, onBack, onSaved }: StockItemDetailViewProps) {
+export function StockItemDetailView({ record, onBack, onSaved, onDeleted }: StockItemDetailViewProps) {
   const [price, setPrice] = useState(String(record.price).replace('.', ','))
   const [quantity, setQuantity] = useState(String(record.quantity))
   const [touched, setTouched] = useState(false)
   const [submission, setSubmission] = useState<Submission>({ state: 'idle' })
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const quantityRef = useRef<HTMLInputElement>(null)
+  const confirmRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     quantityRef.current?.focus()
@@ -38,7 +44,14 @@ export function StockItemDetailView({ record, onBack, onSaved }: StockItemDetail
   const showQuantityError = touched && quantityError
 
   const dirty = parsedPrice !== record.price || parsedQuantity !== record.quantity
-  const busy = submission.state === 'saving'
+  const busy = submission.state === 'saving' || submission.state === 'deleting'
+
+  // "Atrás" del dispositivo: cierra la confirmación si está abierta; si no, vuelve al listado.
+  useBackHandler(true, busy ? () => {} : confirmDelete ? () => setConfirmDelete(false) : onBack)
+
+  useEffect(() => {
+    if (confirmDelete) confirmRef.current?.focus()
+  }, [confirmDelete])
   const priority = getStockPriority(record.quantity)
   const nextPriority = parsedQuantity != null ? getStockPriority(parsedQuantity) : priority
 
@@ -58,6 +71,22 @@ export function StockItemDetailView({ record, onBack, onSaved }: StockItemDetail
     if (result.ok) {
       setSubmission({ state: 'saved' })
       onSaved(result.record)
+    } else {
+      setSubmission({ state: 'error', message: result.error })
+    }
+  }
+
+  const handleDelete = async () => {
+    if (busy) return
+    setSubmission({ state: 'deleting' })
+    let result: DeleteStockResult
+    try {
+      result = await deleteStockItem(record.productId)
+    } catch {
+      result = { ok: false, error: 'Ocurrió un error inesperado al eliminar.' }
+    }
+    if (result.ok) {
+      onDeleted(result.productId, result.mode)
     } else {
       setSubmission({ state: 'error', message: result.error })
     }
@@ -205,14 +234,55 @@ export function StockItemDetailView({ record, onBack, onSaved }: StockItemDetail
             </button>
             <button
               type="button"
-              className={`btn btn--primary stock__next${busy ? ' btn--busy' : ''}`}
+              className={`btn btn--primary stock__next${submission.state === 'saving' ? ' btn--busy' : ''}`}
               onClick={() => void handleSave()}
               disabled={busy || !dirty}
-              aria-busy={busy}
+              aria-busy={submission.state === 'saving'}
             >
-              {busy ? 'Guardando' : submission.state === 'error' ? 'Reintentar' : 'Guardar cambios'}
+              {submission.state === 'saving' ? 'Guardando' : submission.state === 'error' && !confirmDelete ? 'Reintentar' : 'Guardar cambios'}
             </button>
           </footer>
+        </section>
+
+        <section className={`card danger-zone${confirmDelete ? ' danger-zone--open' : ''}`} aria-label="Eliminar producto">
+          {confirmDelete ? (
+            <div role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" className="danger-zone__confirm">
+              <p id="delete-title" className="danger-zone__title">
+                ¿Eliminar {record.name}?
+              </p>
+              <p id="delete-text" className="danger-zone__text">
+                Dejará de aparecer en Ver stock y el escáner no lo reconocerá. Si tiene ventas registradas se da de baja
+                conservando los tickets anteriores
+                {record.quantity > 0 ? ` y sus ${record.quantity === 1 ? '1 unidad' : `${record.quantity} unidades`} salen del stock` : ''}
+                . Esta acción no se puede deshacer.
+              </p>
+              <div className="danger-zone__actions">
+                <button type="button" className="btn btn--ghost" onClick={() => setConfirmDelete(false)} disabled={busy}>
+                  Cancelar
+                </button>
+                <button
+                  ref={confirmRef}
+                  type="button"
+                  className={`btn btn--primary btn--destructive${submission.state === 'deleting' ? ' btn--busy' : ''}`}
+                  onClick={() => void handleDelete()}
+                  disabled={busy}
+                  aria-busy={submission.state === 'deleting'}
+                >
+                  {submission.state === 'deleting' ? 'Eliminando' : submission.state === 'error' ? 'Reintentar' : 'Eliminar'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="danger-zone__row">
+              <div>
+                <p className="danger-zone__title">Eliminar producto</p>
+                <p className="danger-zone__text">Lo quita del stock y del escáner. Las ventas pasadas se conservan.</p>
+              </div>
+              <button type="button" className="btn btn--ghost btn--danger" onClick={() => setConfirmDelete(true)} disabled={busy}>
+                Eliminar
+              </button>
+            </div>
+          )}
         </section>
       </main>
     </div>

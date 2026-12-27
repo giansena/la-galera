@@ -4,12 +4,14 @@ import { MainMenu, type ModuleId } from './components/MainMenu'
 import { SaleModule } from './components/SaleModule'
 import { StockModule } from './components/StockModule'
 import { WelcomeScreen } from './components/WelcomeScreen'
+import { useHistoryNavigation } from './hooks/useHistoryNavigation'
 import { useOfflineSync } from './hooks/useOfflineSync'
 import { useOnboarding } from './hooks/useOnboarding'
 
 export default function App() {
   const { onboarded, completeOnboarding } = useOnboarding()
   useOfflineSync()
+  const { exitHint } = useHistoryNavigation()
   const [activeModule, setActiveModule] = useState<ModuleId | null>(null)
 
   const closeModule = useCallback(() => setActiveModule(null), [])
@@ -31,6 +33,9 @@ export default function App() {
     <div className="app">
       <div className="app-bg" aria-hidden="true" />
       {content}
+      <div className={`exit-hint${exitHint ? ' exit-hint--visible' : ''}`} role="status" aria-live="polite" aria-hidden={!exitHint}>
+        {exitHint && 'Tocá Atrás de nuevo para salir de La Galera'}
+      </div>
     </div>
   )
 }

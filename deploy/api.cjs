@@ -140,6 +140,26 @@ router.patch(
   }),
 );
 
+/** DELETE /api/products/:id → sp_DeleteProduct (baja lógica si tiene ventas; física si no). */
+router.delete(
+  '/products/:id',
+  asyncRoute(async (req, res) => {
+    const id = parseIntParam(req.params.id, { name: 'id' });
+    const r = await withRequest((q) =>
+      q
+        .input('product_id', sql.Int, id)
+        .input('notes', sql.NVarChar(240), null)
+        .execute('dbo.sp_DeleteProduct'),
+    );
+    const row = r.recordset[0];
+    res.json({
+      id: String(row.product_id),
+      mode: row.mode === 'DELETED' ? 'deleted' : 'deactivated',
+      releasedQty: toNumber(row.released_qty) ?? 0,
+    });
+  }),
+);
+
 // --- Stock ------------------------------------------------------------------
 
 /** POST /api/stock { barcode, name, price, quantity, category? } → sp_AddStockEntry. */
@@ -195,14 +215,7 @@ router.post(
     const lines = Array.isArray(body.lines) ? body.lines : Array.isArray(body.items) ? body.items : [];
     if (!lines.length) throw new HttpError(400, 'La venta debe contener al menos un producto.', 'BAD_REQUEST');
 
-    const tvp = new sql.Table('dbo.SaleItemInput');
-    tvp.columns.add('product_id', sql.Int, { nullable: false });
-    tvp.columns.add('quantity', sql.Int, { nullable: false });
-    for (const line of lines) {
-      const productId = parseIntParam(line.productId ?? line.product_id, { name: 'productId' });
-      const quantity = parseIntParam(line.quantity, { name: 'quantity', min: 1, max: 1_000_000 });
-      tvp.rows.add(productId, quantity);
-    }
+    const tvp = buildSaleItemsTvp(lines);
 
     const paymentMethod = typeof body.paymentMethod === 'string' && body.paymentMethod.trim() ? body.paymentMethod.trim().slice(0, 20).toUpperCase() : 'EFECTIVO';
     const createdAt = body.createdAt ? new Date(body.createdAt) : null;
@@ -306,34 +319,129 @@ router.get(
     );
 
     const total = Number(r.recordsets[0][0].total);
-    const sales = new Map();
-    for (const row of r.recordsets[1]) {
-      const key = String(row.sale_id);
-      if (!sales.has(key)) {
-        sales.set(key, {
-          saleId: key,
-          saleNumber: Number(row.sale_id),
-          total: toNumber(row.total_amount),
-          itemCount: toNumber(row.item_count),
-          paymentMethod: row.payment_method,
-          status: row.status,
-          createdAt: toIso(row.created_at),
-          lines: [],
-        });
-      }
-      if (row.sale_item_id != null) {
-        sales.get(key).lines.push({
-          productId: String(row.product_id),
-          barcode: row.barcode_snap,
-          name: row.name_snap,
-          unitPrice: toNumber(row.unit_price_snap),
-          quantity: toNumber(row.quantity),
-          lineTotal: toNumber(row.line_total),
-        });
-      }
-    }
-    const items = Array.from(sales.values());
+    const items = groupSaleRows(r.recordsets[1]);
     res.json({ page, pageSize, total, hasMore: page * pageSize < total, items });
+  }),
+);
+
+/** Agrupa filas cabecera+ítem (LEFT JOIN) en ventas con sus líneas, preservando el orden. */
+function groupSaleRows(rows) {
+  const sales = new Map();
+  for (const row of rows) {
+    const key = String(row.sale_id);
+    if (!sales.has(key)) sales.set(key, mapSaleHeader(row));
+    if (row.sale_item_id != null) sales.get(key).lines.push(mapSaleLine(row));
+  }
+  return Array.from(sales.values());
+}
+
+function mapSaleHeader(row) {
+  return {
+    saleId: String(row.sale_id),
+    saleNumber: Number(row.sale_id),
+    total: toNumber(row.total_amount),
+    itemCount: toNumber(row.item_count),
+    paymentMethod: row.payment_method,
+    status: row.status,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+    lines: [],
+  };
+}
+
+function mapSaleLine(row) {
+  return {
+    productId: String(row.product_id),
+    barcode: row.barcode_snap,
+    name: row.name_snap,
+    unitPrice: toNumber(row.unit_price_snap),
+    quantity: toNumber(row.quantity),
+    lineTotal: toNumber(row.line_total),
+  };
+}
+
+async function loadSale(saleId) {
+  const r = await withRequest((q) =>
+    q.input('saleId', sql.BigInt, saleId).query(
+      `SELECT s.sale_id, s.total_amount, s.item_count, s.payment_method, s.status, s.created_at, s.updated_at,
+              i.sale_item_id, i.product_id, i.barcode_snap, i.name_snap, i.unit_price_snap, i.quantity, i.line_total
+       FROM dbo.sales s
+       LEFT JOIN dbo.sale_items i ON i.sale_id = s.sale_id
+       WHERE s.sale_id = @saleId
+       ORDER BY i.sale_item_id`,
+    ),
+  );
+  const [sale] = groupSaleRows(r.recordset);
+  if (!sale) throw new HttpError(404, 'La venta no existe.', 'NOT_FOUND');
+  return sale;
+}
+
+function buildSaleItemsTvp(lines) {
+  const tvp = new sql.Table('dbo.SaleItemInput');
+  tvp.columns.add('product_id', sql.Int, { nullable: false });
+  tvp.columns.add('quantity', sql.Int, { nullable: false });
+  for (const line of lines) {
+    const productId = parseIntParam(line.productId ?? line.product_id, { name: 'productId' });
+    const quantity = parseIntParam(line.quantity, { name: 'quantity', min: 1, max: 1_000_000 });
+    tvp.rows.add(productId, quantity);
+  }
+  return tvp;
+}
+
+/** GET /api/sales/:id → una venta con sus ítems (cualquier estado). */
+router.get(
+  '/sales/:id',
+  asyncRoute(async (req, res) => {
+    const id = parseIntParam(req.params.id, { name: 'id' });
+    res.json(await loadSale(id));
+  }),
+);
+
+/**
+ * PATCH /api/sales/:id { lines:[{productId, quantity}] } → sp_UpdateSale.
+ * `lines` es la composición final de la venta: los productos ausentes se quitan.
+ */
+router.patch(
+  '/sales/:id',
+  asyncRoute(async (req, res) => {
+    const id = parseIntParam(req.params.id, { name: 'id' });
+    const body = req.body || {};
+    const lines = Array.isArray(body.lines) ? body.lines : [];
+    if (!lines.length) {
+      throw new HttpError(400, 'La venta debe conservar al menos un producto. Para quitar todos los ítems, borrá la venta.', 'BAD_REQUEST');
+    }
+    await withRequest((q) =>
+      q
+        .input('sale_id', sql.BigInt, id)
+        .input('items', buildSaleItemsTvp(lines))
+        .input('notes', sql.NVarChar(240), body.notes ? String(body.notes).slice(0, 240) : null)
+        .execute('dbo.sp_UpdateSale'),
+    );
+    res.json(await loadSale(id));
+  }),
+);
+
+/** DELETE /api/sales/:id → sp_DeleteSale (anula la venta y repone el stock). */
+router.delete(
+  '/sales/:id',
+  asyncRoute(async (req, res) => {
+    const id = parseIntParam(req.params.id, { name: 'id' });
+    const r = await withRequest((q) =>
+      q
+        .input('sale_id', sql.BigInt, id)
+        .input('notes', sql.NVarChar(240), null)
+        .execute('dbo.sp_DeleteSale'),
+    );
+    const row = r.recordset[0];
+    res.json({
+      saleId: String(row.sale_id),
+      saleNumber: Number(row.sale_id),
+      status: row.status,
+      total: toNumber(row.total_amount),
+      itemCount: toNumber(row.item_count),
+      restoredQty: toNumber(row.restored_qty) ?? 0,
+      voidedAt: toIso(row.voided_at),
+    });
   }),
 );
 
@@ -362,7 +470,7 @@ router.use((_req, res) => {
 });
 
 // Errores THROW 5000x de los SPs → 409/400 con el mensaje de negocio.
-const SP_ERROR_STATUS = { 50001: 400, 50002: 409, 50003: 400, 50004: 400, 50005: 404, 50006: 400 };
+const SP_ERROR_STATUS = { 50001: 400, 50002: 409, 50003: 400, 50004: 400, 50005: 404, 50006: 400, 50007: 404, 50008: 409, 50009: 400 };
 
 // eslint-disable-next-line no-unused-vars
 router.use((err, _req, res, _next) => {

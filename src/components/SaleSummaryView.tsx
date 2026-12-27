@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { submitSaleMovement } from '../services/salesService'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 import type { SaleItem, SaleMovementPayload, SubmitSaleResult } from '../types/sale'
 import { formatCurrency } from '../utils/format'
 
@@ -34,6 +35,11 @@ export function SaleSummaryView({
 }: SaleSummaryViewProps) {
   const [submission, setSubmission] = useState<Submission>({ state: 'idle' })
   const primaryRef = useRef<HTMLButtonElement>(null)
+
+  useBackHandler(
+    true,
+    submission.state === 'success' ? onBackToMenu : submission.state === 'submitting' ? () => {} : onBack,
+  )
 
   useEffect(() => {
     primaryRef.current?.focus()

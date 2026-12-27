@@ -4,6 +4,7 @@ import type { SaveStockResult, StockDraft, StockEntryPayload, StockRecord } from
 import { formatCurrency } from '../utils/format'
 import { StepIndicator } from './StepIndicator'
 import { STOCK_STEP_LABELS } from './StockScanStep'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 
 type Submission =
   | { state: 'idle' }
@@ -40,6 +41,11 @@ export function StockSummaryStep({ draft, onBack, onAddAnother, onBackToStockMen
     createdAt: new Date().toISOString(),
     source: 'pwa',
   })
+
+  useBackHandler(
+    true,
+    submission.state === 'success' ? onBackToStockMenu : submission.state === 'saving' ? () => {} : onBack,
+  )
 
   const handleSave = async () => {
     if (submission.state === 'saving') return

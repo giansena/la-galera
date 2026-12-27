@@ -3,6 +3,7 @@ import { findProductByBarcode } from '../services/stockService'
 import type { StockRecord } from '../types/stock'
 import { formatCurrency } from '../utils/format'
 import { BarcodeScannerBox } from './BarcodeScannerBox'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 import { StepIndicator } from './StepIndicator'
 
 export const STOCK_STEP_LABELS = ['Código', 'Datos', 'Confirmar'] as const
@@ -26,6 +27,8 @@ export function StockScanStep({ initialBarcode, onNext, onBack }: StockScanStepP
   const [manualCode, setManualCode] = useState('')
   const requestRef = useRef(0)
   const nextRef = useRef<HTMLButtonElement>(null)
+
+  useBackHandler(true, onBack)
 
   const applyCode = useCallback(async (code: string) => {
     const trimmed = code.trim()

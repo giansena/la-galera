@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 
 type StockMenuViewProps = {
   onAddStock: () => void
@@ -8,6 +9,8 @@ type StockMenuViewProps = {
 
 export function StockMenuView({ onAddStock, onViewStock, onBack }: StockMenuViewProps) {
   const firstRef = useRef<HTMLButtonElement>(null)
+
+  useBackHandler(true, onBack)
 
   useEffect(() => {
     firstRef.current?.focus()

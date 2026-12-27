@@ -3,6 +3,7 @@ import type { StockDraft } from '../types/stock'
 import { formatCurrency, parseDecimal, parseInteger } from '../utils/format'
 import { StepIndicator } from './StepIndicator'
 import { STOCK_STEP_LABELS } from './StockScanStep'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 
 type StockDetailsStepProps = {
   draft: StockDraft
@@ -22,6 +23,8 @@ export function StockDetailsStep({ draft, onNext, onBack, onChangeBarcode }: Sto
   const [quantity, setQuantity] = useState(draft.quantity != null ? String(draft.quantity) : '')
   const [touched, setTouched] = useState(false)
   const nameRef = useRef<HTMLInputElement>(null)
+
+  useBackHandler(true, onBack)
   const quantityRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {

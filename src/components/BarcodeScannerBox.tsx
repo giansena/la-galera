@@ -264,7 +264,8 @@ export function BarcodeScannerBox({ onDetected, paused = false, cooldownMs = 120
     }
   }, [start, stop, setStatus])
 
-  // Pausa al ocultar la pestaña y reanuda al volver.
+  // Pausa al ocultar la pestaña y reanuda al volver. Al abandonar la página (gesto "Atrás"
+  // fuera de la PWA, cierre) se libera la cámara de inmediato.
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) {
@@ -276,8 +277,13 @@ export function BarcodeScannerBox({ onDetected, paused = false, cooldownMs = 120
         void start()
       }
     }
+    const onPageHide = () => stop()
     document.addEventListener('visibilitychange', onVisibility)
-    return () => document.removeEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', onPageHide)
+    }
   }, [start, stop, setStatus])
 
   const showVideo = status === 'scanning' || status === 'starting'

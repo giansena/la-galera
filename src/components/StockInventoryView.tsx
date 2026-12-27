@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 import { listStockItems } from '../services/stockService'
 import type { StockRecord } from '../types/stock'
 import { formatCurrency } from '../utils/format'
@@ -45,7 +46,18 @@ export function StockInventoryView({ onBack, onAddStock }: StockInventoryViewPro
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Record<StockPriority, boolean>>(DEFAULT_EXPANDED)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+
+  // Queda registrado debajo del handler del detalle: Atrás desde el detalle vuelve al listado,
+  // y desde el listado vuelve al menú de Stock.
+  useBackHandler(true, onBack)
+
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(null), 5000)
+    return () => window.clearTimeout(t)
+  }, [notice])
 
   const refresh = useCallback(async () => {
     try {
@@ -101,6 +113,19 @@ export function StockInventoryView({ onBack, onAddStock }: StockInventoryViewPro
     )
   }
 
+  const handleDeleted = (productId: string, mode: 'deleted' | 'deactivated') => {
+    const removed = items.find((it) => it.productId === productId)
+    setSelectedId(null)
+    setLoad((prev) => (prev.state === 'ready' ? { state: 'ready', items: prev.items.filter((it) => it.productId !== productId) } : prev))
+    setNotice(
+      removed
+        ? mode === 'deleted'
+          ? `${removed.name} se eliminó del stock.`
+          : `${removed.name} se dio de baja; sus ventas anteriores se conservan.`
+        : 'Producto eliminado.',
+    )
+  }
+
   const selected = selectedId ? items.find((it) => it.productId === selectedId) ?? null : null
 
   if (selected) {
@@ -110,6 +135,7 @@ export function StockInventoryView({ onBack, onAddStock }: StockInventoryViewPro
         record={selected}
         onBack={() => setSelectedId(null)}
         onSaved={handleSaved}
+        onDeleted={handleDeleted}
       />
     )
   }
@@ -148,6 +174,12 @@ export function StockInventoryView({ onBack, onAddStock }: StockInventoryViewPro
       </header>
 
       <main className="inventory" aria-label="Inventario">
+        {notice && (
+          <p className="review__saved inventory__notice" role="status">
+            {notice}
+          </p>
+        )}
+
         {load.state === 'loading' && (
           <div className="inventory__state" role="status">
             <span className="module__pulse" aria-hidden="true" />

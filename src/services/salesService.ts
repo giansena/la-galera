@@ -1,9 +1,12 @@
 import type {
+  DeleteSaleResult,
   Product,
+  SaleLineUpdate,
   SaleMovement,
   SaleMovementPayload,
   SalesKpis,
   SubmitSaleResult,
+  UpdateSaleResult,
 } from '../types/sale'
 import { api, ApiError, readLocalJson, writeLocalJson } from './api'
 
@@ -12,6 +15,7 @@ import { api, ApiError, readLocalJson, writeLocalJson } from './api'
    - GET  /api/products/:barcode  → lookup en el escáner
    - POST /api/sales              → sp_RecordSale (devuelve sale_id real)
    - GET  /api/sales              → paginado de 20 + búsqueda (Control)
+   - PATCH/DELETE /api/sales/:id  → sp_UpdateSale / sp_DeleteSale (Control → Editar / Borrar)
    - GET  /api/control/kpis       → vw_ControlKPIs (hora Argentina -03:00)
    La cola local (localStorage) es solo respaldo ante caída del servidor.
    ========================================================================== */
@@ -178,14 +182,15 @@ type ApiSalesPage = {
   pageSize: number
   total: number
   hasMore: boolean
-  items: Array<ApiSaleResponse & { lines: SaleMovement['lines'] }>
+  items: ApiSale[]
 }
 
 export type SalesPage = { items: SaleMovement[]; total: number; hasMore: boolean; page: number }
 
-export async function fetchSalesPage(page: number, query = ''): Promise<SalesPage> {
-  const data = await api.get<ApiSalesPage>('/sales', { page, pageSize: SALES_PAGE_SIZE, q: query.trim() || undefined })
-  const items: SaleMovement[] = data.items.map((s) => ({
+type ApiSale = ApiSaleResponse & { lines: SaleMovement['lines'] }
+
+function apiSaleToMovement(s: ApiSale): SaleMovement {
+  return {
     saleId: s.saleId,
     saleNumber: s.saleNumber,
     saleDraftId: `#${s.saleNumber}`,
@@ -194,10 +199,50 @@ export async function fetchSalesPage(page: number, query = ''): Promise<SalesPag
     total: s.total,
     createdAt: s.createdAt,
     status: 'synced',
-  }))
+  }
+}
+
+export async function fetchSalesPage(page: number, query = ''): Promise<SalesPage> {
+  const data = await api.get<ApiSalesPage>('/sales', { page, pageSize: SALES_PAGE_SIZE, q: query.trim() || undefined })
+  const items: SaleMovement[] = data.items.map(apiSaleToMovement)
   // Las ventas pendientes de sincronizar se muestran primero, solo en la primera página sin filtro.
   const pending = page === 1 && !query.trim() ? readQueue().map(queuedToMovement).reverse() : []
   return { items: [...pending, ...items], total: data.total + pending.length, hasMore: data.hasMore, page: data.page }
+}
+
+/* ==========================================================================
+   Edición y anulación de ventas (Control). Solo para ventas ya sincronizadas.
+   ========================================================================== */
+
+function describeFailure(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    return err.isUnavailable ? 'Sin conexión con el servidor. Reintentá cuando vuelva la señal.' : err.message
+  }
+  return fallback
+}
+
+/** Reemplaza la composición de la venta; el stock y los KPIs se recalculan en SQL. */
+export async function updateSale(saleId: string, lines: SaleLineUpdate[]): Promise<UpdateSaleResult> {
+  try {
+    const sale = await api.patch<ApiSale>(`/sales/${encodeURIComponent(saleId)}`, {
+      lines: lines.map((l) => ({ productId: Number(l.productId), quantity: l.quantity })),
+    })
+    return { ok: true, sale: apiSaleToMovement(sale) }
+  } catch (err) {
+    return { ok: false, error: describeFailure(err, 'No se pudo actualizar la venta.') }
+  }
+}
+
+type ApiDeletedSale = { saleId: string; status: string; restoredQty: number }
+
+/** Anula la venta (status VOIDED) y repone el stock de sus ítems. */
+export async function deleteSale(saleId: string): Promise<DeleteSaleResult> {
+  try {
+    const r = await api.delete<ApiDeletedSale>(`/sales/${encodeURIComponent(saleId)}`)
+    return { ok: true, saleId: r.saleId, restoredQty: r.restoredQty }
+  } catch (err) {
+    return { ok: false, error: describeFailure(err, 'No se pudo borrar la venta.') }
+  }
 }
 
 /* ==========================================================================

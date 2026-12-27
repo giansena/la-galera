@@ -38,3 +38,6 @@ export type SaveStockResult =
   | { ok: false; error: string }
 
 export type UpdateStockResult = SaveStockResult
+
+/** `deleted`: borrado físico (sin ventas). `deactivated`: baja lógica (conserva tickets pasados). */
+export type DeleteStockResult = { ok: true; productId: string; mode: 'deleted' | 'deactivated' } | { ok: false; error: string }

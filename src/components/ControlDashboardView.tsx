@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 import { fetchSalesKpis, fetchSalesPage, KPI_WINDOWS, SALES_PAGE_SIZE } from '../services/salesService'
 import type { SaleMovement, SalesKpis, SalesKpiValue } from '../types/sale'
 import { formatCurrency, formatDateTime } from '../utils/format'
@@ -46,9 +47,12 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<SaleMovement | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const lastFocusedRef = useRef<HTMLElement | null>(null)
   const requestSeq = useRef(0)
+
+  useBackHandler(true, onBack)
 
   const trimmedQuery = query.trim()
 
@@ -115,6 +119,45 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
     lastFocusedRef.current?.focus()
   }
 
+  const refreshKpis = useCallback(async () => {
+    try {
+      setKpis(await fetchSalesKpis())
+    } catch {
+      // Los KPIs se vuelven a pedir en el próximo refresh completo.
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(null), 5000)
+    return () => window.clearTimeout(t)
+  }, [notice])
+
+  // Tras editar: la fila se actualiza en sitio (sin perder páginas cargadas) y se recalculan los KPIs.
+  const handleSaleUpdated = (sale: SaleMovement) => {
+    setSelected(sale)
+    setLoad((prev) =>
+      prev.state === 'ready' ? { ...prev, sales: prev.sales.map((s) => (s.saleId === sale.saleId ? sale : s)) } : prev,
+    )
+    void refreshKpis()
+  }
+
+  // Tras borrar: la venta sale del listado y del conteo; el stock ya fue repuesto en SQL.
+  const handleSaleDeleted = (saleId: string, restoredQty: number) => {
+    const number = selected?.saleNumber
+    setSelected(null)
+    lastFocusedRef.current = null
+    setLoad((prev) =>
+      prev.state === 'ready'
+        ? { ...prev, sales: prev.sales.filter((s) => s.saleId !== saleId), total: Math.max(0, prev.total - 1) }
+        : prev,
+    )
+    setNotice(
+      `Venta${number != null ? ` #${number}` : ''} borrada. Se repusieron ${restoredQty === 1 ? '1 unidad' : `${restoredQty} unidades`} al stock.`,
+    )
+    void refreshKpis()
+  }
+
   return (
     <div className="screen control">
       <header className="header">
@@ -133,6 +176,11 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
         </section>
 
         <section className="movements" aria-label="Movimientos">
+          {notice && (
+            <p className="review__saved movements__notice" role="status">
+              {notice}
+            </p>
+          )}
           <div className="movements__toolbar">
             <h2 className="movements__title">Movimientos</h2>
             <div className="search" role="search">
@@ -241,7 +289,7 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
         </section>
       </main>
 
-      <SaleDetailModal sale={selected} onClose={closeSale} />
+      <SaleDetailModal sale={selected} onClose={closeSale} onUpdated={handleSaleUpdated} onDeleted={handleSaleDeleted} />
     </div>
   )
 }

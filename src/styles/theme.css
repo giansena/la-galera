@@ -468,3 +468,51 @@ button {
     width: 100%;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Acciones destructivas (borrar venta / eliminar producto)
+   -------------------------------------------------------------------------- */
+
+.btn--destructive {
+  background: #8a3b3b;
+  color: var(--on-accent);
+}
+
+.btn--destructive:hover {
+  background: #6f2c2c;
+}
+
+/* --------------------------------------------------------------------------
+   Aviso al retroceder desde el menú principal (gesto "Atrás" del dispositivo)
+   -------------------------------------------------------------------------- */
+
+.exit-hint {
+  position: fixed;
+  left: 50%;
+  bottom: calc(1.25rem + var(--safe-bottom));
+  z-index: 50;
+  max-width: calc(100% - 2rem);
+  padding: 0.7rem 1.1rem;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--surface);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 12px);
+  transition: opacity var(--dur-base) ease, transform var(--dur-base) var(--ease-out);
+}
+
+.exit-hint--visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .exit-hint {
+    transition: none;
+  }
+}

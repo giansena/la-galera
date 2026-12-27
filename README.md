@@ -25,11 +25,14 @@ npm run db:smoke       # smoke test end-to-end contra producción (o `node scrip
 | --- | --- |
 | `dbo.products` | Catálogo + stock consolidado (`barcode` único, `unit_price`, `stock_qty`, umbrales `low_stock_limit`=3 / `mod_stock_limit`=10) |
 | `dbo.stock_movements` | Historial `IN` / `OUT` / `ADJUST` con `qty_before`/`qty_after` y `reference_id` (= `sale_id` en ventas) |
-| `dbo.sales`, `dbo.sale_items` | Cabecera e ítems con snapshot de nombre/código/precio |
+| `dbo.sales`, `dbo.sale_items` | Cabecera e ítems con snapshot de nombre/código/precio. `status` = `COMPLETED` / `VOIDED` (anulada), con `updated_at` / `voided_at` |
 | `dbo.SaleItemInput` | Tipo de tabla `(product_id, quantity)` para `sp_RecordSale` |
 | `dbo.sp_AddStockEntry` | Alta de stock: upsert por código de barras + movimiento `IN` |
 | `dbo.sp_RecordSale` | Venta transaccional: valida stock, inserta cabecera/ítems, descuenta y registra `OUT`. Acepta `@created_at` para sincronizar ventas encoladas offline |
 | `dbo.sp_AdjustProduct` | Edición de precio/cantidad desde "Ver stock" + movimiento `ADJUST` |
+| `dbo.sp_UpdateSale` | Edición de una venta (Control): recibe la composición final, aplica el delta en `stock_qty`, registra `ADJUST` con `reference_id = sale_id` y recalcula `total_amount` / `item_count` |
+| `dbo.sp_DeleteSale` | Anulación de una venta (Control): repone el stock de cada ítem con `ADJUST`, marca `status = 'VOIDED'`; deja de contar en KPIs y listado |
+| `dbo.sp_DeleteProduct` | Baja de producto (Ver stock): lógica (`is_active = 0`, stock a 0 con `ADJUST`) si tiene ventas; física si no |
 | `dbo.vw_StockPriority` | `URGENTE` / `MODERADO` / `MENOR` según umbrales |
 | `dbo.vw_ControlKPIs` | Hoy / últimos 7 días / últimos 30 días en hora Argentina (`SWITCHOFFSET(created_at, '-03:00')`) |
 
@@ -43,10 +46,14 @@ La base es serverless con auto-pausa: la primera consulta tras una pausa puede t
 | `GET` | `/api/health` | Conexión a la base (`{ ok, db, now, latencyMs }`) |
 | `GET` | `/api/products/:barcode` | Producto activo por código (404 si no existe) |
 | `PATCH` | `/api/products/:id` | `{ name?, price?, quantity? }` → `sp_AdjustProduct` |
+| `DELETE` | `/api/products/:id` | → `sp_DeleteProduct`, devuelve `{ id, mode: 'deleted' \| 'deactivated' }` |
 | `POST` | `/api/stock` | `{ barcode, name, price, quantity }` → `sp_AddStockEntry` |
 | `GET` | `/api/stock/priority?q=` | `vw_StockPriority` ordenada por prioridad y nombre |
 | `POST` | `/api/sales` | `{ lines: [{ productId, quantity }], createdAt? }` → `sp_RecordSale`, devuelve `saleId` |
 | `GET` | `/api/sales?page=1&pageSize=20&q=` | Ventas con ítems, paginadas, búsqueda por número / producto / código / monto |
+| `GET` | `/api/sales/:id` | Una venta con sus ítems (cualquier estado) |
+| `PATCH` | `/api/sales/:id` | `{ lines: [{ productId, quantity }] }` composición final → `sp_UpdateSale` (409 si falta stock) |
+| `DELETE` | `/api/sales/:id` | → `sp_DeleteSale`, devuelve `{ saleId, status: 'VOIDED', restoredQty }` |
 | `GET` | `/api/control/kpis` | `vw_ControlKPIs` |
 
 Errores de negocio de los SP (`THROW 5000x`) se devuelven como `400`/`404`/`409` con `{ error, code }`
@@ -111,6 +118,7 @@ src/
     SaleDetailModal.tsx           # Desglose de una venta (dialog nativo)
   hooks/
     useOnboarding.ts              # Persistencia en localStorage (clave versionada)
+    useHistoryNavigation.ts       # Botón "Atrás" del dispositivo ↔ pila de pantallas (history.pushState / popstate)
     useOfflineSync.ts             # Reenvía las colas offline (ventas/stock) al montar y al volver online
     useOnlineStatus.ts            # Indicador de estado del encabezado
     useSaleDraft.ts               # Estado de la venta en curso (agregar, deshacer, limpiar, agrupar)
@@ -183,6 +191,12 @@ El listado viene de `GET /api/stock/priority` (`vw_StockPriority`). Al tocar un 
 el detalle con edición de precio y cantidad; **Guardar cambios** hace `PATCH /api/products/:id`
 (`sp_AdjustProduct`), que registra un movimiento `ADJUST` si cambia la cantidad.
 
+**Eliminar producto** (con confirmación) hace `DELETE /api/products/:id` (`sp_DeleteProduct`). Si el
+producto tiene ventas registradas se da de baja lógica (`is_active = 0`, stock a 0 con `ADJUST`) para
+no romper los tickets pasados; desaparece de `vw_StockPriority` y el escáner deja de reconocerlo. Si
+nunca se vendió, se borra físicamente. Volver a cargarlo desde "Agregar stock" con el mismo código lo
+reactiva.
+
 ## Módulo Control
 
 Tres KPIs calculados en SQL (`vw_ControlKPIs`, vía `GET /api/control/kpis`) en hora Argentina
@@ -194,7 +208,26 @@ antigua, en páginas de 20 (`SALES_PAGE_SIZE`) con **Cargar más**, y el buscado
 de 300 ms, resuelto en el servidor) acepta número (`Venta #42`, `#42`, `42`), nombre de producto
 (sin distinguir acentos), código de barras, monto total o precio unitario (`9.500`, `$9.500`,
 `4.750,50`). Las ventas encoladas offline se muestran primero como "Pendiente de sincronizar".
-Al tocar una venta se abre un `<dialog>` con el desglose completo.
+Al tocar una venta se abre un `<dialog>` con el desglose completo y las acciones **Editar** y **Borrar**
+(solo para ventas sincronizadas):
+
+- **Editar**: steppers por línea y **Quitar** / **Restaurar**; el total y los ítems se recalculan en vivo.
+  **Guardar cambios** hace `PATCH /api/sales/:id` (`sp_UpdateSale`), que aplica el delta en el stock
+  (409 si no alcanza), registra `ADJUST` por producto y devuelve la venta recalculada. La fila del
+  listado se actualiza en sitio y los KPIs se vuelven a pedir.
+- **Borrar**: confirmación explícita (muestra cuántas unidades se reponen). `DELETE /api/sales/:id`
+  (`sp_DeleteSale`) repone el stock, marca la venta `VOIDED` y la saca del listado y de los KPIs.
+
+## Navegación con el botón "Atrás" del dispositivo
+
+`src/hooks/useHistoryNavigation.ts` sincroniza la pila de pantallas con `history`. Cada pantalla con
+botón **Volver** registra su acción con `useBackHandler(enabled, handler)`; el hook mantiene una
+entrada de `history` por nivel y, ante `popstate`, ejecuta el handler del tope (equivale a tocar
+**Volver**). En el menú principal hay una entrada centinela: un "Atrás" muestra el aviso discreto
+"Tocá Atrás de nuevo para salir" durante ~2 s; un segundo "Atrás" sale de la PWA y, si no, la entrada
+se restaura. La sincronización es convergente (reload en profundidad, botón "Adelante", pantallas que
+no pueden retroceder mientras guardan). Al retroceder desde el escáner, `BarcodeScannerBox` libera la
+cámara en su desmontaje y también ante `pagehide`.
 
 ## Permiso de cámara
 

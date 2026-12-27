@@ -1025,3 +1025,66 @@
     flex: 1;
   }
 }
+
+/* Zona de eliminación (detalle de producto) --------------------------------- */
+
+.danger-zone {
+  padding: 1.1rem 1.25rem;
+  border-color: var(--critical-border);
+  background: color-mix(in srgb, var(--critical-bg) 55%, var(--surface));
+  transition: border-color var(--dur-base) ease, background-color var(--dur-base) ease;
+}
+
+.danger-zone--open {
+  background: var(--critical-bg);
+}
+
+.danger-zone__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.danger-zone__title {
+  margin: 0;
+  font-weight: 700;
+  color: var(--critical-text);
+}
+
+.danger-zone__text {
+  margin: 0.2rem 0 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.danger-zone__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.danger-zone__confirm .danger-zone__title {
+  font-size: 1.05rem;
+}
+
+.danger-zone__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 0.4rem;
+}
+
+.inventory__notice {
+  animation: reading-in var(--dur-base) var(--ease-out) both;
+}
+
+@media (max-width: 479px) {
+  .danger-zone__row .btn,
+  .danger-zone__actions .btn {
+    flex: 1;
+  }
+}

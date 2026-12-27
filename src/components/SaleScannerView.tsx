@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { lookupProductByBarcode } from '../services/salesService'
+import { useBackHandler } from '../hooks/useHistoryNavigation'
 import type { Product } from '../types/sale'
 import { formatCurrency } from '../utils/format'
 import { BarcodeScannerBox } from './BarcodeScannerBox'
@@ -39,6 +40,8 @@ export function SaleScannerView({
   const requestRef = useRef(0)
 
   const hasItems = itemCount > 0
+
+  useBackHandler(true, onBack)
 
   const resolveCode = useCallback(async (code: string) => {
     const trimmed = code.trim()

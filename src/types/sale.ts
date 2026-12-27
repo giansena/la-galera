@@ -75,3 +75,13 @@ export type SalesKpis = {
   last7Days: SalesKpiValue
   last30Days: SalesKpiValue
 }
+
+/** Composición final de una venta al editarla: cantidades nuevas por producto (los ausentes se quitan). */
+export type SaleLineUpdate = {
+  productId: string
+  quantity: number
+}
+
+export type UpdateSaleResult = { ok: true; sale: SaleMovement } | { ok: false; error: string }
+
+export type DeleteSaleResult = { ok: true; saleId: string; restoredQty: number } | { ok: false; error: string }

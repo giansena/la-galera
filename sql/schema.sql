@@ -94,6 +94,15 @@ BEGIN
 END
 GO
 
+-- Auditoría de edición/anulación de ventas (Control → Editar / Borrar).
+IF COL_LENGTH(N'dbo.sales', N'updated_at') IS NULL
+  ALTER TABLE dbo.sales ADD updated_at DATETIMEOFFSET NULL;
+GO
+
+IF COL_LENGTH(N'dbo.sales', N'voided_at') IS NULL
+  ALTER TABLE dbo.sales ADD voided_at DATETIMEOFFSET NULL;
+GO
+
 -------------------------------------------------------------------------------
 -- 2. Tipo de tabla para los ítems de una venta
 -------------------------------------------------------------------------------
@@ -190,10 +199,14 @@ BEGIN
   INSERT INTO @grouped (product_id, quantity)
   SELECT product_id, SUM(quantity) FROM @items GROUP BY product_id;
 
-  IF EXISTS (SELECT 1 FROM @grouped g LEFT JOIN dbo.products p ON p.product_id = g.product_id WHERE p.product_id IS NULL)
+  IF EXISTS (
+    SELECT 1 FROM @grouped g
+    LEFT JOIN dbo.products p ON p.product_id = g.product_id AND p.is_active = 1
+    WHERE p.product_id IS NULL
+  )
   BEGIN
     ROLLBACK TRAN;
-    THROW 50005, 'Uno de los productos de la venta no existe.', 1;
+    THROW 50005, 'Uno de los productos de la venta no existe o fue dado de baja.', 1;
   END
 
   IF EXISTS (
@@ -281,6 +294,216 @@ BEGIN
 
   SELECT product_id, barcode, name, category, unit_price, stock_qty, updated_at
   FROM dbo.products WHERE product_id = @product_id;
+END
+GO
+
+-- Anulación de una venta (Control → Borrar). Baja lógica: status = 'VOIDED'.
+-- Repone el stock de cada ítem y registra movimientos ADJUST compensatorios
+-- referenciando la venta. La venta deja de contar en vw_ControlKPIs y en el listado.
+CREATE OR ALTER PROCEDURE dbo.sp_DeleteSale
+  @sale_id BIGINT,
+  @notes   NVARCHAR(240) = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  BEGIN TRAN;
+
+  DECLARE @status VARCHAR(16);
+  SELECT @status = status FROM dbo.sales WITH (UPDLOCK, HOLDLOCK) WHERE sale_id = @sale_id;
+
+  IF @status IS NULL
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50007, 'La venta no existe.', 1;
+  END
+  IF @status <> 'COMPLETED'
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50008, 'La venta ya fue anulada.', 1;
+  END
+
+  DECLARE @lines TABLE (product_id INT PRIMARY KEY, quantity INT NOT NULL, unit_price_snap DECIMAL(12,2) NOT NULL);
+  INSERT INTO @lines (product_id, quantity, unit_price_snap)
+  SELECT product_id, SUM(quantity), MAX(unit_price_snap)
+  FROM dbo.sale_items WHERE sale_id = @sale_id
+  GROUP BY product_id;
+
+  INSERT INTO dbo.stock_movements (product_id, movement_type, qty_delta, qty_before, qty_after, unit_price_snap, reference_id, notes)
+  SELECT p.product_id, 'ADJUST', l.quantity, p.stock_qty, p.stock_qty + l.quantity, l.unit_price_snap, @sale_id,
+         COALESCE(@notes, CONCAT(N'Anulación de venta #', @sale_id))
+  FROM @lines l JOIN dbo.products p WITH (UPDLOCK, HOLDLOCK) ON p.product_id = l.product_id;
+
+  UPDATE p
+  SET p.stock_qty  = p.stock_qty + l.quantity,
+      p.updated_at = SYSDATETIMEOFFSET()
+  FROM dbo.products p JOIN @lines l ON l.product_id = p.product_id;
+
+  UPDATE dbo.sales
+  SET status     = 'VOIDED',
+      voided_at  = SYSDATETIMEOFFSET(),
+      updated_at = SYSDATETIMEOFFSET()
+  WHERE sale_id = @sale_id;
+
+  COMMIT TRAN;
+
+  SELECT s.sale_id, s.total_amount, s.item_count, s.payment_method, s.status, s.created_at, s.updated_at, s.voided_at,
+         (SELECT COALESCE(SUM(quantity), 0) FROM @lines) AS restored_qty
+  FROM dbo.sales s WHERE s.sale_id = @sale_id;
+END
+GO
+
+-- Edición de una venta (Control → Editar). @items trae la composición final:
+-- cantidades nuevas por producto; los productos de la venta ausentes en @items se quitan.
+-- Solo se permiten productos que ya forman parte de la venta (precio = snapshot original).
+-- Aplica el delta en products.stock_qty, registra ADJUST por producto y recalcula total/ítems.
+CREATE OR ALTER PROCEDURE dbo.sp_UpdateSale
+  @sale_id BIGINT,
+  @items   dbo.SaleItemInput READONLY,
+  @notes   NVARCHAR(240) = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  IF NOT EXISTS (SELECT 1 FROM @items)
+    THROW 50003, 'La venta debe conservar al menos un producto. Para quitar todos los ítems, borrá la venta.', 1;
+
+  BEGIN TRAN;
+
+  DECLARE @status VARCHAR(16);
+  SELECT @status = status FROM dbo.sales WITH (UPDLOCK, HOLDLOCK) WHERE sale_id = @sale_id;
+
+  IF @status IS NULL
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50007, 'La venta no existe.', 1;
+  END
+  IF @status <> 'COMPLETED'
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50008, 'Solo se pueden editar ventas completadas.', 1;
+  END
+
+  DECLARE @new TABLE (product_id INT PRIMARY KEY, quantity INT NOT NULL);
+  INSERT INTO @new (product_id, quantity)
+  SELECT product_id, SUM(quantity) FROM @items GROUP BY product_id;
+
+  IF EXISTS (
+    SELECT 1 FROM @new n
+    WHERE NOT EXISTS (SELECT 1 FROM dbo.sale_items i WHERE i.sale_id = @sale_id AND i.product_id = n.product_id)
+  )
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50009, 'Solo se pueden modificar o quitar productos que ya forman parte de la venta.', 1;
+  END
+
+  -- delta > 0: se vende más (baja stock); delta < 0: se devuelve (sube stock).
+  DECLARE @delta TABLE (
+    product_id INT PRIMARY KEY, old_qty INT NOT NULL, new_qty INT NOT NULL, delta INT NOT NULL, unit_price_snap DECIMAL(12,2) NOT NULL
+  );
+  INSERT INTO @delta (product_id, old_qty, new_qty, delta, unit_price_snap)
+  SELECT i.product_id, SUM(i.quantity), COALESCE(n.quantity, 0), COALESCE(n.quantity, 0) - SUM(i.quantity), MAX(i.unit_price_snap)
+  FROM dbo.sale_items i LEFT JOIN @new n ON n.product_id = i.product_id
+  WHERE i.sale_id = @sale_id
+  GROUP BY i.product_id, n.quantity;
+
+  IF EXISTS (
+    SELECT 1 FROM @delta d
+    JOIN dbo.products p WITH (UPDLOCK, HOLDLOCK) ON p.product_id = d.product_id
+    WHERE d.delta > 0 AND p.stock_qty < d.delta
+  )
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50002, 'Stock insuficiente para aumentar la cantidad.', 1;
+  END
+
+  INSERT INTO dbo.stock_movements (product_id, movement_type, qty_delta, qty_before, qty_after, unit_price_snap, reference_id, notes)
+  SELECT p.product_id, 'ADJUST', -d.delta, p.stock_qty, p.stock_qty - d.delta, d.unit_price_snap, @sale_id,
+         COALESCE(@notes, CONCAT(N'Edición de venta #', @sale_id))
+  FROM @delta d JOIN dbo.products p ON p.product_id = d.product_id
+  WHERE d.delta <> 0;
+
+  UPDATE p
+  SET p.stock_qty  = p.stock_qty - d.delta,
+      p.updated_at = SYSDATETIMEOFFSET()
+  FROM dbo.products p JOIN @delta d ON d.product_id = p.product_id
+  WHERE d.delta <> 0;
+
+  DELETE i
+  FROM dbo.sale_items i JOIN @delta d ON d.product_id = i.product_id
+  WHERE i.sale_id = @sale_id AND d.new_qty = 0;
+
+  UPDATE i
+  SET i.quantity = d.new_qty
+  FROM dbo.sale_items i JOIN @delta d ON d.product_id = i.product_id
+  WHERE i.sale_id = @sale_id AND d.new_qty > 0 AND d.delta <> 0;
+
+  UPDATE s
+  SET s.total_amount = x.total_amount,
+      s.item_count   = x.item_count,
+      s.updated_at   = CASE WHEN EXISTS (SELECT 1 FROM @delta WHERE delta <> 0) THEN SYSDATETIMEOFFSET() ELSE s.updated_at END
+  FROM dbo.sales s
+  CROSS APPLY (SELECT SUM(line_total) AS total_amount, SUM(quantity) AS item_count FROM dbo.sale_items WHERE sale_id = @sale_id) x
+  WHERE s.sale_id = @sale_id;
+
+  COMMIT TRAN;
+
+  SELECT sale_id, total_amount, item_count, payment_method, status, created_at, updated_at
+  FROM dbo.sales WHERE sale_id = @sale_id;
+
+  SELECT sale_item_id, product_id, barcode_snap, name_snap, unit_price_snap, quantity, line_total
+  FROM dbo.sale_items WHERE sale_id = @sale_id ORDER BY sale_item_id;
+END
+GO
+
+-- Baja de producto (Ver stock → Eliminar). Si tiene historial en sale_items hace baja lógica
+-- (is_active = 0, stock a 0 con ADJUST) para no romper los tickets; si no, borrado físico.
+CREATE OR ALTER PROCEDURE dbo.sp_DeleteProduct
+  @product_id INT,
+  @notes      NVARCHAR(240) = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  BEGIN TRAN;
+
+  DECLARE @qty INT, @price DECIMAL(12,2), @mode VARCHAR(16);
+  SELECT @qty = stock_qty, @price = unit_price
+  FROM dbo.products WITH (UPDLOCK, HOLDLOCK)
+  WHERE product_id = @product_id;
+
+  IF @qty IS NULL
+  BEGIN
+    ROLLBACK TRAN;
+    THROW 50005, 'El producto no existe.', 1;
+  END
+
+  IF EXISTS (SELECT 1 FROM dbo.sale_items WHERE product_id = @product_id)
+  BEGIN
+    SET @mode = 'DEACTIVATED';
+    IF @qty <> 0
+      INSERT INTO dbo.stock_movements (product_id, movement_type, qty_delta, qty_before, qty_after, unit_price_snap, notes)
+      VALUES (@product_id, 'ADJUST', -@qty, @qty, 0, @price, COALESCE(@notes, N'Baja de producto desde PWA Ver stock'));
+
+    UPDATE dbo.products
+    SET is_active  = 0,
+        stock_qty  = 0,
+        updated_at = SYSDATETIMEOFFSET()
+    WHERE product_id = @product_id;
+  END
+  ELSE
+  BEGIN
+    SET @mode = 'DELETED';
+    DELETE FROM dbo.stock_movements WHERE product_id = @product_id;
+    DELETE FROM dbo.products WHERE product_id = @product_id;
+  END
+
+  COMMIT TRAN;
+
+  SELECT @product_id AS product_id, @mode AS mode, @qty AS released_qty;
 END
 GO
 

@@ -1,4 +1,11 @@
-import type { SaveStockResult, StockEntryPayload, StockItemUpdates, StockRecord, UpdateStockResult } from '../types/stock'
+import type {
+  DeleteStockResult,
+  SaveStockResult,
+  StockEntryPayload,
+  StockItemUpdates,
+  StockRecord,
+  UpdateStockResult,
+} from '../types/stock'
 import { api, ApiError, readLocalJson, writeLocalJson } from './api'
 
 /* ==========================================================================
@@ -42,6 +49,7 @@ export interface StockGateway {
   save(payload: StockEntryPayload): Promise<SaveStockResult>
   list(query?: string): Promise<StockRecord[]>
   update(productId: string, updates: StockItemUpdates): Promise<UpdateStockResult>
+  remove(productId: string): Promise<DeleteStockResult>
 }
 
 type QueuedEntry = StockEntryPayload & { entryId: string; queuedAt: string }
@@ -114,6 +122,18 @@ export const apiStockGateway: StockGateway = {
       return { ok: false, error: 'No se pudo actualizar el producto.' }
     }
   },
+
+  async remove(productId) {
+    try {
+      const r = await api.delete<{ id: string; mode: 'deleted' | 'deactivated' }>(`/products/${encodeURIComponent(productId)}`)
+      return { ok: true, productId: r.id, mode: r.mode }
+    } catch (err) {
+      if (err instanceof ApiError) {
+        return { ok: false, error: err.isUnavailable ? 'Sin conexión con el servidor. Reintentá cuando vuelva la señal.' : err.message }
+      }
+      return { ok: false, error: 'No se pudo eliminar el producto.' }
+    }
+  },
 }
 
 let activeGateway: StockGateway = apiStockGateway
@@ -134,6 +154,11 @@ export function listStockItems(query?: string): Promise<StockRecord[]> {
 /** Edición directa de precio/cantidad desde "Ver stock". */
 export function updateStockItem(productId: string, updates: StockItemUpdates): Promise<UpdateStockResult> {
   return activeGateway.update(productId, updates)
+}
+
+/** Baja de producto desde "Ver stock": lógica si tiene ventas, física si no. */
+export function deleteStockItem(productId: string): Promise<DeleteStockResult> {
+  return activeGateway.remove(productId)
 }
 
 export function getQueuedStockEntries(): ReadonlyArray<QueuedEntry> {
