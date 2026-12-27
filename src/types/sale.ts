@@ -1,0 +1,77 @@
+export type Product = {
+  id: string
+  barcode: string
+  name: string
+  price: number
+}
+
+/** Una línea de la venta en curso. Cada escaneo confirmado genera una línea. */
+export type SaleItem = {
+  /** Identificador único de la línea (no del producto) para deshacer con precisión. */
+  lineId: string
+  productId: string
+  barcode: string
+  name: string
+  unitPrice: number
+  quantity: number
+  addedAt: string
+}
+
+export type SaleDraft = {
+  /**
+   * Correlativo local del borrador. Se reemplaza por el ID real de la tabla
+   * `ventas` cuando el backend confirme el movimiento.
+   */
+  saleDraftId: string
+  items: SaleItem[]
+  createdAt: string
+}
+
+export type SaleMovementLine = {
+  productId: string
+  barcode: string
+  name: string
+  unitPrice: number
+  quantity: number
+  lineTotal: number
+}
+
+export type SaleMovementPayload = {
+  saleDraftId: string
+  lines: SaleMovementLine[]
+  itemCount: number
+  total: number
+  currency: 'ARS'
+  createdAt: string
+  /** Cliente que originó la venta (PWA, terminal, etc.). */
+  source: 'pwa'
+}
+
+export type SubmitSaleResult =
+  | { ok: true; saleId: string; queued: boolean }
+  | { ok: false; error: string }
+
+/** Venta confirmada (fila de la tabla `ventas`), tal como la consume Control. */
+export type SaleMovement = {
+  saleId: string
+  /** Número correlativo legible (`Venta #42`). */
+  saleNumber: number
+  saleDraftId: string
+  lines: SaleMovementLine[]
+  itemCount: number
+  total: number
+  createdAt: string
+  /** `queued`: guardada localmente a la espera de sincronizar. `demo`: dato de ejemplo. */
+  status: 'queued' | 'synced' | 'demo'
+}
+
+export type SalesKpiValue = {
+  total: number
+  count: number
+}
+
+export type SalesKpis = {
+  today: SalesKpiValue
+  last7Days: SalesKpiValue
+  last30Days: SalesKpiValue
+}
