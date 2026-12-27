@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  computeSalesKpis,
-  filterSalesMovements,
-  KPI_WINDOWS,
-  listSalesMovements,
-  paginateSales,
-  SALES_PAGE_SIZE,
-} from '../services/salesService'
-import type { SaleMovement, SalesKpiValue } from '../types/sale'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { fetchSalesKpis, fetchSalesPage, KPI_WINDOWS, SALES_PAGE_SIZE } from '../services/salesService'
+import type { SaleMovement, SalesKpis, SalesKpiValue } from '../types/sale'
 import { formatCurrency, formatDateTime } from '../utils/format'
 import { SaleDetailModal } from './SaleDetailModal'
 
-type LoadState = { state: 'loading' } | { state: 'ready'; sales: SaleMovement[] } | { state: 'error'; message: string }
+type LoadState =
+  | { state: 'loading' }
+  | { state: 'ready'; sales: SaleMovement[]; total: number; hasMore: boolean; page: number }
+  | { state: 'error'; message: string }
+
+const EMPTY_KPIS: SalesKpis = { today: { total: 0, count: 0 }, last7Days: { total: 0, count: 0 }, last30Days: { total: 0, count: 0 } }
+const SEARCH_DEBOUNCE_MS = 300
 
 type ControlDashboardViewProps = {
   onBack: () => void
@@ -42,35 +41,64 @@ function KpiCard({ label, hint, value }: { label: string; hint: string; value: S
 
 export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
   const [load, setLoad] = useState<LoadState>({ state: 'loading' })
+  const [kpis, setKpis] = useState<SalesKpis>(EMPTY_KPIS)
   const [query, setQuery] = useState('')
-  const [visibleCount, setVisibleCount] = useState(SALES_PAGE_SIZE)
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<SaleMovement | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const lastFocusedRef = useRef<HTMLElement | null>(null)
+  const requestSeq = useRef(0)
+
+  const trimmedQuery = query.trim()
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(trimmedQuery), SEARCH_DEBOUNCE_MS)
+    return () => clearTimeout(t)
+  }, [trimmedQuery])
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current
+    setLoad({ state: 'loading' })
     try {
-      const sales = await listSalesMovements()
-      setLoad({ state: 'ready', sales })
+      const [page, kpiData] = await Promise.all([fetchSalesPage(1, debouncedQuery), fetchSalesKpis().catch(() => null)])
+      if (seq !== requestSeq.current) return
+      if (kpiData) setKpis(kpiData)
+      setLoad({ state: 'ready', sales: page.items, total: page.total, hasMore: page.hasMore, page: page.page })
     } catch {
-      setLoad({ state: 'error', message: 'No se pudieron cargar las ventas.' })
+      if (seq !== requestSeq.current) return
+      setLoad({ state: 'error', message: 'No se pudieron cargar las ventas. Verificá la conexión con el servidor.' })
     }
-  }, [])
+  }, [debouncedQuery])
 
   useEffect(() => {
     void refresh()
   }, [refresh])
 
+  const loadMore = async () => {
+    if (load.state !== 'ready' || loadingMore) return
+    setLoadingMore(true)
+    const seq = requestSeq.current
+    try {
+      const next = await fetchSalesPage(load.page + 1, debouncedQuery)
+      if (seq !== requestSeq.current) return
+      setLoad((prev) =>
+        prev.state === 'ready'
+          ? { state: 'ready', sales: [...prev.sales, ...next.items], total: next.total, hasMore: next.hasMore, page: next.page }
+          : prev,
+      )
+    } catch {
+      // Se mantiene lo ya cargado; el botón permite reintentar.
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
   const sales = load.state === 'ready' ? load.sales : []
-  const trimmedQuery = query.trim()
-
-  const kpis = useMemo(() => computeSalesKpis(sales), [sales])
-  const filtered = useMemo(() => filterSalesMovements(sales, trimmedQuery), [sales, trimmedQuery])
-  const { visible, hasMore } = paginateSales(filtered, visibleCount)
-
-  useEffect(() => {
-    setVisibleCount(SALES_PAGE_SIZE)
-  }, [trimmedQuery])
+  const total = load.state === 'ready' ? load.total : 0
+  const hasMore = load.state === 'ready' && load.hasMore
+  const visible = sales
+  const filtered = sales
 
   const clearSearch = () => {
     setQuery('')
@@ -144,14 +172,14 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
             </div>
           )}
 
-          {load.state === 'ready' && sales.length === 0 && (
+          {load.state === 'ready' && sales.length === 0 && !debouncedQuery && (
             <div className="inventory__state">
               <p className="inventory__state-title">Todavía no hay ventas registradas</p>
               <p>Las ventas confirmadas desde el módulo Venta aparecerán acá.</p>
             </div>
           )}
 
-          {load.state === 'ready' && sales.length > 0 && filtered.length === 0 && (
+          {load.state === 'ready' && filtered.length === 0 && debouncedQuery && (
             <div className="inventory__state">
               <p className="inventory__state-title">Sin resultados para “{trimmedQuery}”</p>
               <p>Probá con el número de venta, un producto, un código de barras o un monto.</p>
@@ -164,8 +192,8 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
           {filtered.length > 0 && (
             <>
               <p className="movements__count" aria-live="polite">
-                Mostrando <span className="num">{visible.length}</span> de <span className="num">{filtered.length}</span>
-                {trimmedQuery ? ' coincidencias' : filtered.length === 1 ? ' venta' : ' ventas'}
+                Mostrando <span className="num">{visible.length}</span> de <span className="num">{total}</span>
+                {debouncedQuery ? ' coincidencias' : total === 1 ? ' venta' : ' ventas'}
               </p>
 
               <ol className="sales">
@@ -196,12 +224,14 @@ export function ControlDashboardView({ onBack }: ControlDashboardViewProps) {
                 <div className="movements__more">
                   <button
                     type="button"
-                    className="btn btn--ghost"
-                    onClick={() => setVisibleCount((n) => n + SALES_PAGE_SIZE)}
+                    className={`btn btn--ghost${loadingMore ? ' btn--busy' : ''}`}
+                    onClick={() => void loadMore()}
+                    disabled={loadingMore}
+                    aria-busy={loadingMore}
                   >
-                    Cargar más
+                    {loadingMore ? 'Cargando' : 'Cargar más'}
                     <span className="movements__more-hint">
-                      {Math.min(SALES_PAGE_SIZE, filtered.length - visible.length)} de {filtered.length - visible.length} restantes
+                      {Math.min(SALES_PAGE_SIZE, total - visible.length)} de {total - visible.length} restantes
                     </span>
                   </button>
                 </div>

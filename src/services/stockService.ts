@@ -1,156 +1,124 @@
 import type { SaveStockResult, StockEntryPayload, StockItemUpdates, StockRecord, UpdateStockResult } from '../types/stock'
-import { createId } from '../utils/format'
-import { findInCatalog, MOCK_CATALOG } from './catalog'
+import { api, ApiError, readLocalJson, writeLocalJson } from './api'
 
 /* ==========================================================================
-   Almacén local de stock (mock)
-   Reemplazar por llamadas a la API / SQL (tablas `productos` y `stock`)
-   manteniendo las mismas firmas públicas.
+   Stock — conectado a la API (/api/products, /api/stock) sobre Azure SQL.
+   La cola local (localStorage) se usa solo como respaldo cuando el servidor
+   no responde; se reintenta con `syncQueuedStockEntries()` al volver online.
    ========================================================================== */
 
-const RECORDS_KEY = 'la_galera_stock_records_v1'
-const ENTRIES_KEY = 'la_galera_stock_entries_v1'
-const LATENCY_MS = 120
-
-function readJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key)
-    return raw ? (JSON.parse(raw) as T) : fallback
-  } catch {
-    return fallback
-  }
+/** Fila de producto tal como la devuelve la API (GET /api/products/:barcode, vw_StockPriority). */
+export type ApiProduct = {
+  id: string
+  barcode: string
+  name: string
+  category: string | null
+  price: number
+  quantity: number
+  updatedAt: string | null
+  priority?: 'URGENTE' | 'MODERADO' | 'MENOR'
+  priorityOrder?: number
+  movementId?: string
 }
 
-function writeJson(key: string, value: unknown): void {
-  window.localStorage.setItem(key, JSON.stringify(value))
+export function apiProductToRecord(p: ApiProduct): StockRecord {
+  return { productId: p.id, barcode: p.barcode, name: p.name, price: p.price, quantity: p.quantity, updatedAt: p.updatedAt }
 }
 
-function readRecords(): StockRecord[] {
-  return readJson<StockRecord[]>(RECORDS_KEY, [])
-}
-
-/** Búsqueda sincrónica usada también por Venta para resolver precios actualizados. */
-export function getStockRecord(barcode: string): StockRecord | null {
-  return readRecords().find((r) => r.barcode === barcode) ?? null
-}
-
-/**
- * Devuelve el producto si ya existe (primero en stock local, luego en catálogo)
- * para precargar nombre/precio en el alta.
- */
+/** Devuelve el producto si ya existe en la base para precargar nombre/precio en el alta. */
 export async function findProductByBarcode(code: string): Promise<StockRecord | null> {
   const barcode = code.trim()
   if (!barcode) return null
-  await new Promise((resolve) => setTimeout(resolve, LATENCY_MS))
-
-  const record = getStockRecord(barcode)
-  if (record) return record
-
-  const product = findInCatalog(barcode)
-  if (!product) return null
-  return {
-    productId: product.id,
-    barcode: product.barcode,
-    name: product.name,
-    price: product.price,
-    quantity: 0,
-    updatedAt: null,
+  try {
+    const product = await api.get<ApiProduct>(`/products/${encodeURIComponent(barcode)}`)
+    return apiProductToRecord(product)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null
+    throw err
   }
-}
-
-function catalogAsRecord(productId: string): StockRecord | null {
-  const product = MOCK_CATALOG.find((p) => p.id === productId)
-  if (!product) return null
-  return { productId: product.id, barcode: product.barcode, name: product.name, price: product.price, quantity: 0, updatedAt: null }
 }
 
 export interface StockGateway {
   save(payload: StockEntryPayload): Promise<SaveStockResult>
-  list(): Promise<StockRecord[]>
+  list(query?: string): Promise<StockRecord[]>
   update(productId: string, updates: StockItemUpdates): Promise<UpdateStockResult>
 }
 
 type QueuedEntry = StockEntryPayload & { entryId: string; queuedAt: string }
 
-export const localStockGateway: StockGateway = {
+const STOCK_QUEUE_KEY = 'la_galera_stock_queue_v2'
+
+function readQueue(): QueuedEntry[] {
+  return readLocalJson<QueuedEntry[]>(STOCK_QUEUE_KEY, [])
+}
+
+function writeQueue(queue: QueuedEntry[]): boolean {
+  return writeLocalJson(STOCK_QUEUE_KEY, queue)
+}
+
+async function postStockEntry(payload: StockEntryPayload): Promise<StockRecord> {
+  const product = await api.post<ApiProduct>('/stock', {
+    barcode: payload.barcode,
+    name: payload.name,
+    price: payload.price,
+    quantity: payload.quantity,
+    notes: `Ingreso desde PWA Agregar stock (${payload.createdAt})`,
+  })
+  return apiProductToRecord(product)
+}
+
+export const apiStockGateway: StockGateway = {
   async save(payload) {
-    await new Promise((resolve) => setTimeout(resolve, 350))
     try {
-      const records = readRecords()
-      const index = records.findIndex((r) => r.barcode === payload.barcode)
-      const now = new Date().toISOString()
-
-      const record: StockRecord =
-        index >= 0
-          ? {
-              ...records[index],
-              name: payload.name,
-              price: payload.price,
-              quantity: records[index].quantity + payload.quantity,
-              updatedAt: now,
-            }
-          : {
-              productId: payload.previous?.productId ?? createId('p'),
-              barcode: payload.barcode,
-              name: payload.name,
-              price: payload.price,
-              quantity: payload.quantity,
-              updatedAt: now,
-            }
-
-      if (index >= 0) records[index] = record
-      else records.push(record)
-      writeJson(RECORDS_KEY, records)
-
-      const entries = readJson<QueuedEntry[]>(ENTRIES_KEY, [])
-      entries.push({ ...payload, entryId: createId('se'), queuedAt: now })
-      writeJson(ENTRIES_KEY, entries)
-
+      const record = await postStockEntry(payload)
+      return { ok: true, record, queued: false }
+    } catch (err) {
+      if (err instanceof ApiError && !err.isUnavailable) {
+        return { ok: false, error: err.message }
+      }
+      // Sin servidor: guardar en la cola local y reflejar el estado estimado.
+      const queue = readQueue()
+      queue.push({ ...payload, entryId: `local-${Date.now().toString(36)}`, queuedAt: new Date().toISOString() })
+      if (!writeQueue(queue)) {
+        return { ok: false, error: 'Sin conexión y no se pudo guardar el ingreso en este dispositivo.' }
+      }
+      const record: StockRecord = {
+        productId: payload.previous?.productId ?? `pending-${payload.barcode}`,
+        barcode: payload.barcode,
+        name: payload.name,
+        price: payload.price,
+        quantity: (payload.previous?.quantity ?? 0) + payload.quantity,
+        updatedAt: null,
+      }
       return { ok: true, record, queued: true }
-    } catch {
-      return { ok: false, error: 'No se pudo guardar el stock en este dispositivo.' }
     }
   },
 
-  async list() {
-    await new Promise((resolve) => setTimeout(resolve, LATENCY_MS))
-    const records = readRecords()
-    const known = new Set(records.map((r) => r.barcode))
-    // Los productos de catálogo sin movimientos se listan con stock 0 (críticos).
-    const fromCatalog = MOCK_CATALOG.filter((p) => !known.has(p.barcode)).map(
-      (p): StockRecord => ({ productId: p.id, barcode: p.barcode, name: p.name, price: p.price, quantity: 0, updatedAt: null }),
-    )
-    return [...records, ...fromCatalog].sort((a, b) => a.name.localeCompare(b.name, 'es'))
+  async list(query) {
+    const products = await api.get<ApiProduct[]>('/stock/priority', { q: query?.trim() || undefined })
+    return products.map(apiProductToRecord)
   },
 
   async update(productId, updates) {
-    await new Promise((resolve) => setTimeout(resolve, 350))
     try {
-      const records = readRecords()
-      const index = records.findIndex((r) => r.productId === productId)
-      const base = index >= 0 ? records[index] : catalogAsRecord(productId)
-      if (!base) return { ok: false, error: 'El producto ya no existe.' }
-
-      const record: StockRecord = {
-        ...base,
-        name: updates.name?.trim() || base.name,
-        price: updates.price ?? base.price,
-        quantity: updates.quantity ?? base.quantity,
-        updatedAt: new Date().toISOString(),
+      const body: Record<string, unknown> = {}
+      if (updates.name !== undefined) body.name = updates.name
+      if (updates.price !== undefined) body.price = updates.price
+      if (updates.quantity !== undefined) body.quantity = updates.quantity
+      const product = await api.patch<ApiProduct>(`/products/${encodeURIComponent(productId)}`, body)
+      return { ok: true, record: apiProductToRecord(product), queued: false }
+    } catch (err) {
+      if (err instanceof ApiError) {
+        return { ok: false, error: err.isUnavailable ? 'Sin conexión con el servidor. Reintentá cuando vuelva la señal.' : err.message }
       }
-      if (index >= 0) records[index] = record
-      else records.push(record)
-      writeJson(RECORDS_KEY, records)
-      return { ok: true, record, queued: true }
-    } catch {
-      return { ok: false, error: 'No se pudo actualizar el stock en este dispositivo.' }
+      return { ok: false, error: 'No se pudo actualizar el producto.' }
     }
   },
 }
 
-let activeGateway: StockGateway = localStockGateway
+let activeGateway: StockGateway = apiStockGateway
 
-/** Permite inyectar el gateway real (API/SQL) sin tocar las vistas. */
+/** Permite inyectar otro gateway (tests, modo demo) sin tocar las vistas. */
 export function setStockGateway(gateway: StockGateway): void {
   activeGateway = gateway
 }
@@ -159,11 +127,42 @@ export function saveStockEntry(payload: StockEntryPayload): Promise<SaveStockRes
   return activeGateway.save(payload)
 }
 
-export function listStockItems(): Promise<StockRecord[]> {
-  return activeGateway.list()
+export function listStockItems(query?: string): Promise<StockRecord[]> {
+  return activeGateway.list(query)
 }
 
 /** Edición directa de precio/cantidad desde "Ver stock". */
 export function updateStockItem(productId: string, updates: StockItemUpdates): Promise<UpdateStockResult> {
   return activeGateway.update(productId, updates)
+}
+
+export function getQueuedStockEntries(): ReadonlyArray<QueuedEntry> {
+  return readQueue()
+}
+
+/**
+ * Reintenta enviar los ingresos de stock encolados offline, en orden.
+ * Devuelve cuántos se sincronizaron; se detiene en el primer fallo de red.
+ */
+export async function syncQueuedStockEntries(): Promise<number> {
+  const queue = readQueue()
+  if (queue.length === 0) return 0
+  let synced = 0
+  const remaining = [...queue]
+  for (const entry of queue) {
+    try {
+      await postStockEntry(entry)
+      remaining.shift()
+      synced += 1
+    } catch (err) {
+      if (err instanceof ApiError && !err.isUnavailable) {
+        // Rechazado por validación: descartarlo para no bloquear la cola.
+        remaining.shift()
+        continue
+      }
+      break
+    }
+  }
+  writeQueue(remaining)
+  return synced
 }

@@ -12,6 +12,7 @@ type Lookup =
   | { state: 'loading' }
   | { state: 'existing'; record: StockRecord }
   | { state: 'new' }
+  | { state: 'error'; message: string }
 
 type StockScanStepProps = {
   initialBarcode: string
@@ -32,7 +33,15 @@ export function StockScanStep({ initialBarcode, onNext, onBack }: StockScanStepP
     setBarcode(trimmed)
     const requestId = ++requestRef.current
     setLookup({ state: 'loading' })
-    const record = await findProductByBarcode(trimmed)
+    let record: StockRecord | null
+    try {
+      record = await findProductByBarcode(trimmed)
+    } catch (err) {
+      if (requestId !== requestRef.current) return
+      const message = err instanceof Error && err.message ? err.message : 'No se pudo consultar el catálogo.'
+      setLookup({ state: 'error', message })
+      return
+    }
     if (requestId !== requestRef.current) return
     setLookup(record ? { state: 'existing', record } : { state: 'new' })
   }, [])
@@ -51,7 +60,7 @@ export function StockScanStep({ initialBarcode, onNext, onBack }: StockScanStepP
     setManualCode('')
   }
 
-  const canContinue = barcode.length > 0 && lookup.state !== 'loading'
+  const canContinue = barcode.length > 0 && lookup.state !== 'loading' && lookup.state !== 'error'
 
   const handleNext = () => {
     if (!canContinue) return
@@ -103,6 +112,15 @@ export function StockScanStep({ initialBarcode, onNext, onBack }: StockScanStepP
                   <div className="reading__existing">
                     <span className="reading__tag reading__tag--new">Producto nuevo</span>
                     <p className="reading__placeholder">Vas a cargar nombre, precio y cantidad.</p>
+                  </div>
+                )}
+                {lookup.state === 'error' && (
+                  <div className="reading__existing">
+                    <span className="reading__tag">Sin conexión</span>
+                    <p className="reading__placeholder">{lookup.message}</p>
+                    <button type="button" className="btn btn--ghost btn--sm" onClick={() => void applyCode(barcode)}>
+                      Reintentar
+                    </button>
                   </div>
                 )}
               </>

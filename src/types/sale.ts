@@ -19,8 +19,8 @@ export type SaleItem = {
 
 export type SaleDraft = {
   /**
-   * Correlativo local del borrador. Se reemplaza por el ID real de la tabla
-   * `ventas` cuando el backend confirme el movimiento.
+   * Correlativo local del borrador (`B-00001`). El número definitivo es el
+   * `sale_id` de `dbo.sales` que devuelve `POST /api/sales`.
    */
   saleDraftId: string
   items: SaleItem[]
@@ -61,8 +61,8 @@ export type SaleMovement = {
   itemCount: number
   total: number
   createdAt: string
-  /** `queued`: guardada localmente a la espera de sincronizar. `demo`: dato de ejemplo. */
-  status: 'queued' | 'synced' | 'demo'
+  /** `queued`: guardada localmente a la espera de sincronizar. `synced`: registrada en Azure SQL. */
+  status: 'queued' | 'synced'
 }
 
 export type SalesKpiValue = {

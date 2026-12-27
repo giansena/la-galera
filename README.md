@@ -1,15 +1,69 @@
 # La Galera
 
-PWA de punto de venta — React + Vite + TypeScript + `vite-plugin-pwa`.
+PWA de punto de venta — React + Vite + TypeScript + `vite-plugin-pwa`, con API Node/Express
+(`deploy/`) sobre **Azure SQL Database** (`la-galera.database.windows.net` / base `la-galera`).
 
 ## Scripts
 
 ```bash
 npm install
-npm run dev       # desarrollo
-npm run build     # type-check + build de producción (genera dist/ con SW y manifest)
-npm run preview   # sirve dist/ para probar la PWA instalable
+cp .env.example .env   # completar SQL_USER / SQL_PASSWORD (archivo ignorado por git)
+npm run api            # API Express + estáticos en http://localhost:8080 (lee .env)
+npm run dev            # Vite en 5173, proxea /api -> 8080
+npm run build          # type-check + build de producción (genera dist/ con SW y manifest)
+npm run preview        # sirve dist/ para probar la PWA instalable
+npm run db:schema      # aplica sql/schema.sql (idempotente) a la base configurada en .env
+npm run db:reset       # BORRA todos los datos operativos (solo para limpiar datos de prueba)
+npm run db:smoke       # smoke test end-to-end contra producción (o `node scripts/smoke-test.cjs http://localhost:8080`)
 ```
+
+## Base de datos (Azure SQL)
+
+`sql/schema.sql` es T-SQL idempotente (`IF OBJECT_ID … IS NULL` / `CREATE OR ALTER`):
+
+| Objeto | Rol |
+| --- | --- |
+| `dbo.products` | Catálogo + stock consolidado (`barcode` único, `unit_price`, `stock_qty`, umbrales `low_stock_limit`=3 / `mod_stock_limit`=10) |
+| `dbo.stock_movements` | Historial `IN` / `OUT` / `ADJUST` con `qty_before`/`qty_after` y `reference_id` (= `sale_id` en ventas) |
+| `dbo.sales`, `dbo.sale_items` | Cabecera e ítems con snapshot de nombre/código/precio |
+| `dbo.SaleItemInput` | Tipo de tabla `(product_id, quantity)` para `sp_RecordSale` |
+| `dbo.sp_AddStockEntry` | Alta de stock: upsert por código de barras + movimiento `IN` |
+| `dbo.sp_RecordSale` | Venta transaccional: valida stock, inserta cabecera/ítems, descuenta y registra `OUT`. Acepta `@created_at` para sincronizar ventas encoladas offline |
+| `dbo.sp_AdjustProduct` | Edición de precio/cantidad desde "Ver stock" + movimiento `ADJUST` |
+| `dbo.vw_StockPriority` | `URGENTE` / `MODERADO` / `MENOR` según umbrales |
+| `dbo.vw_ControlKPIs` | Hoy / últimos 7 días / últimos 30 días en hora Argentina (`SWITCHOFFSET(created_at, '-03:00')`) |
+
+La base es serverless con auto-pausa: la primera consulta tras una pausa puede tardar hasta ~60 s;
+`deploy/db.cjs` reintenta automáticamente.
+
+## API (`deploy/api.cjs`)
+
+| Método | Ruta | Descripción |
+| --- | --- | --- |
+| `GET` | `/api/health` | Conexión a la base (`{ ok, db, now, latencyMs }`) |
+| `GET` | `/api/products/:barcode` | Producto activo por código (404 si no existe) |
+| `PATCH` | `/api/products/:id` | `{ name?, price?, quantity? }` → `sp_AdjustProduct` |
+| `POST` | `/api/stock` | `{ barcode, name, price, quantity }` → `sp_AddStockEntry` |
+| `GET` | `/api/stock/priority?q=` | `vw_StockPriority` ordenada por prioridad y nombre |
+| `POST` | `/api/sales` | `{ lines: [{ productId, quantity }], createdAt? }` → `sp_RecordSale`, devuelve `saleId` |
+| `GET` | `/api/sales?page=1&pageSize=20&q=` | Ventas con ítems, paginadas, búsqueda por número / producto / código / monto |
+| `GET` | `/api/control/kpis` | `vw_ControlKPIs` |
+
+Errores de negocio de los SP (`THROW 5000x`) se devuelven como `400`/`404`/`409` con `{ error, code }`
+(p. ej. `409 SQL_50002` = stock insuficiente).
+
+### Variables de entorno
+
+| Variable | Valor |
+| --- | --- |
+| `SQL_SERVER` | `la-galera.database.windows.net` |
+| `SQL_DATABASE` | `la-galera` |
+| `SQL_USER` | usuario SQL |
+| `SQL_PASSWORD` | contraseña |
+
+En local van en `.env` (ignorado por git). En Azure son **App Settings** del App Service
+(portal → Configuración → Variables de entorno, o `az webapp config appsettings set`). Nunca se
+incluyen en el ZIP ni llegan al frontend.
 
 ## Deploy a Azure App Service (Linux, Node 24 LTS)
 
@@ -25,10 +79,12 @@ Credenciales (nunca en el repo): `AZURE_DEPLOY_USER`/`AZURE_DEPLOY_PASS` por ent
 `.env.deploy` local, o el perfil de publicación descargado del portal guardado en la raíz como
 `la-galera.PublishSettings.xml`. Todos están en `.gitignore`.
 
-El ZIP contiene `dist/` más `deploy/server.cjs` y `deploy/package.json`: un servidor HTTP sin
-dependencias que App Service arranca con `npm start`. Sirve la SPA con fallback a `index.html`,
-`Cache-Control: no-store` en `index.html`/`sw.js`/`manifest.webmanifest` (para que las
-actualizaciones de la PWA lleguen al instante) y `immutable` de un año en `assets/`.
+El ZIP contiene `dist/`, `deploy/server.cjs` + `api.cjs` + `db.cjs`, `package.json`/`package-lock.json`
+y `node_modules/` de producción (`express`, `mssql`, `dotenv`, instalados en el stage con `npm ci --omit=dev`).
+App Service arranca `npm start` → `server.cjs`, que monta la API en `/api` y sirve la SPA con
+fallback a `index.html`, `Cache-Control: no-store` en `index.html`/`sw.js`/`manifest.webmanifest`
+y `immutable` de un año en `assets/`. El Service Worker excluye `/api/*` del fallback y no lo cachea.
+Al terminar, el script verifica `/api/health`.
 
 ## Estructura
 
@@ -55,13 +111,13 @@ src/
     SaleDetailModal.tsx           # Desglose de una venta (dialog nativo)
   hooks/
     useOnboarding.ts              # Persistencia en localStorage (clave versionada)
+    useOfflineSync.ts             # Reenvía las colas offline (ventas/stock) al montar y al volver online
     useOnlineStatus.ts            # Indicador de estado del encabezado
     useSaleDraft.ts               # Estado de la venta en curso (agregar, deshacer, limpiar, agrupar)
   services/
-    catalog.ts                    # Catálogo base mock compartido por Venta y Stock
-    salesService.ts               # lookupProductByBarcode, submitSaleMovement, listSalesMovements, KPIs, búsqueda
-    demoSales.ts                  # Ventas de ejemplo deterministas para Control
-    stockService.ts               # findProductByBarcode, saveStockEntry, listStockItems, updateStockItem
+    api.ts                        # fetch tipado a /api, ApiError, helpers de localStorage
+    salesService.ts               # lookupProductByBarcode, submitSaleMovement, fetchSalesPage, fetchSalesKpis, cola offline
+    stockService.ts               # findProductByBarcode, saveStockEntry, listStockItems, updateStockItem, cola offline
   types/
     sale.ts                       # SaleItem, SaleDraft, SaleMovementPayload, …
     stock.ts                      # StockDraft, StockEntryPayload, StockRecord
@@ -84,48 +140,32 @@ src/
 2. **Lectura activa**: cada código consulta `lookupProductByBarcode` y muestra precio/nombre con
    un botón **OK** para sumarlo. **Deshacer** quita la última línea, **Limpiar** vacía (con
    confirmación en el mismo botón) y **Total** pasa al resumen.
-3. **Resumen**: `Venta número B-00001` (correlativo local `saleDraftId`), detalle agrupado por
-   producto y total. **Agregar movimiento** llama a `submitSaleMovement(payload)`.
+3. **Resumen**: `Borrador B-00001` (correlativo local mientras se arma), detalle agrupado por
+   producto y total. **Agregar movimiento** hace `POST /api/sales` (`sp_RecordSale`) y la pantalla
+   de confirmación muestra **Venta número `#<sale_id>`** con el ID real de `dbo.sales`.
 
-### Conectar al backend
+### Respaldo offline
 
-`submitSaleMovement` delega en un `SalesGateway`. Por defecto usa `localQueueGateway`, que guarda
-el payload en `localStorage` (`la_galera_sale_queue_v1`). Para persistir en la tabla `ventas`:
-
-```ts
-import { setSalesGateway } from './services/salesService'
-
-setSalesGateway({
-  async submit(payload) {
-    const res = await fetch('/api/ventas', { method: 'POST', body: JSON.stringify(payload) })
-    if (!res.ok) return { ok: false, error: 'No se pudo registrar la venta.' }
-    const { id } = await res.json()
-    return { ok: true, saleId: id, queued: false }
-  },
-})
-```
-
-Reemplazá también el catálogo mock de `lookupProductByBarcode` por la consulta real manteniendo
-la firma `(code: string) => Promise<Product | null>`.
-
-Códigos de prueba del mock: `7790001000011` ($2.500), `7790001000028` ($6.000),
-`7790001000035` ($500).
+Si el servidor no responde (sin red, 502/503/504, timeout), la venta se guarda en
+`localStorage` (`la_galera_sale_queue_v2`) y se muestra como pendiente. `useOfflineSync` la
+reenvía (con su `createdAt` original) al montar la app y cada vez que vuelve el evento `online`.
+Los rechazos de negocio (p. ej. stock insuficiente) no se encolan: se muestran como error.
 
 ## Módulo Stock
 
 Menú intermedio con **Agregar stock** y **Ver stock**. El alta tiene 3 pasos:
 
 1. **Código**: escaneo con `BarcodeScannerBox` o entrada manual. Al detectar un código se llama a
-   `findProductByBarcode` (busca primero en el stock local, luego en el catálogo base) para
-   precargar nombre y precio si el producto ya existe.
+   `findProductByBarcode` (`GET /api/products/:barcode`) para precargar nombre y precio si el
+   producto ya existe. Si no hay conexión se ofrece **Reintentar**.
 2. **Datos**: nombre, precio (acepta `4.750,50`) y cantidad (con stepper −/+). Valida campos
    obligatorios y valores mayores a cero. Si el producto existe, el foco arranca en cantidad.
 3. **Confirmar**: resumen exacto e indicación de si es producto nuevo, si se suma stock o si
    además se actualiza el precio. **Guardar** llama a `saveStockEntry(payload)`.
 
-`saveStockEntry` delega en un `StockGateway` (por defecto `localStockGateway`, que mantiene
-`la_galera_stock_records_v1` con el stock consolidado y `la_galera_stock_entries_v1` con cada
-ingreso). Inyectá el gateway real con `setStockGateway({ save, list, update })`.
+`saveStockEntry` hace `POST /api/stock` (`sp_AddStockEntry`: crea el producto o suma cantidad y
+actualiza nombre/precio). Sin conexión, el ingreso se encola en `la_galera_stock_queue_v2` y se
+sincroniza al volver online.
 
 ### Ver stock
 
@@ -139,29 +179,22 @@ auto-expansión de los grupos con coincidencias). Los umbrales viven en
 | Stock moderado      | 4 a 10 unidades   | ámbar apagado `#7D6433` |
 | Preocupación menor  | más de 10         | celeste grisáceo        |
 
-Al tocar un producto se abre el detalle (misma estructura que el resumen de alta) con edición de
-precio y cantidad; **Guardar cambios** llama a `updateStockItem(productId, { price, quantity })`.
-Los productos del catálogo base sin movimientos se listan con stock 0 (críticos) y al editarlos
-se crea su registro.
+El listado viene de `GET /api/stock/priority` (`vw_StockPriority`). Al tocar un producto se abre
+el detalle con edición de precio y cantidad; **Guardar cambios** hace `PATCH /api/products/:id`
+(`sp_AdjustProduct`), que registra un movimiento `ADJUST` si cambia la cantidad.
 
 ## Módulo Control
 
-Tres KPIs calculados en zona horaria local a partir de `createdAt` de cada venta
-(`computeSalesKpis`): **Hoy** (desde las 00:00), **Últimos 7 días** y **Último mes**. Las ventanas
-son móviles y están definidas en `KPI_WINDOWS` (`last7Days: 7`, `last30Days: 30`); "Último mes"
-usa los últimos 30 días, no el mes calendario.
+Tres KPIs calculados en SQL (`vw_ControlKPIs`, vía `GET /api/control/kpis`) en hora Argentina
+(-03:00): **Hoy** (desde las 00:00), **Últimos 7 días** y **Último mes**. Las ventanas son móviles;
+"Último mes" usa los últimos 30 días, no el mes calendario.
 
-El listado de movimientos (`listSalesMovements`) viene ordenado de la venta más reciente a la más
-antigua, muestra 20 por página (`SALES_PAGE_SIZE`) con **Cargar más**, y el buscador
-(`filterSalesMovements`) acepta número (`Venta #42`, `#42`, `42`, `B-00042`), nombre de producto,
-código de barras, monto total o precio unitario (`9.500`, `$9.500`, `4.750,50`) y fecha legible
-(`26 dic`). Al tocar una venta se abre un `<dialog>` con el desglose completo.
-
-Cuando no hay ventas registradas se siembran una vez ventas de ejemplo de los últimos 40 días
-(`la_galera_sales_demo_v1`, generadas de forma determinista en `services/demoSales.ts`) y el
-correlativo de las ventas reales continúa después de ellas. Para operar solo con datos reales,
-poné `DEMO_SALES_ENABLED = false` en `salesService.ts` o dejá esa clave en `[]`. Para conectar al
-backend, implementá `SalesGateway.list()` además de `submit()`.
+El listado de movimientos (`GET /api/sales`) viene ordenado de la venta más reciente a la más
+antigua, en páginas de 20 (`SALES_PAGE_SIZE`) con **Cargar más**, y el buscador (con *debounce*
+de 300 ms, resuelto en el servidor) acepta número (`Venta #42`, `#42`, `42`), nombre de producto
+(sin distinguir acentos), código de barras, monto total o precio unitario (`9.500`, `$9.500`,
+`4.750,50`). Las ventas encoladas offline se muestran primero como "Pendiente de sincronizar".
+Al tocar una venta se abre un `<dialog>` con el desglose completo.
 
 ## Permiso de cámara
 
@@ -172,7 +205,7 @@ muestra instrucciones y deja disponible la carga manual. Un indicador sutil info
 (`Cámara activa`, `Permiso pendiente`, `Sin acceso`). La cámara requiere HTTPS o `localhost`.
 
 Los productos y precios cargados desde Stock quedan disponibles de inmediato en el módulo Venta
-(`lookupProductByBarcode` consulta el stock local antes que el catálogo base).
+(ambos consultan `dbo.products` a través de `GET /api/products/:barcode`).
 
 ## Onboarding y versionado
 

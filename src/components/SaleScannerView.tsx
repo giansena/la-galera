@@ -9,6 +9,7 @@ type Lookup =
   | { state: 'loading'; code: string }
   | { state: 'found'; product: Product }
   | { state: 'notFound'; code: string }
+  | { state: 'error'; code: string; message: string }
 
 type SaleScannerViewProps = {
   itemCount: number
@@ -44,7 +45,15 @@ export function SaleScannerView({
     if (!trimmed) return
     const requestId = ++requestRef.current
     setLookup({ state: 'loading', code: trimmed })
-    const product = await lookupProductByBarcode(trimmed)
+    let product: Product | null
+    try {
+      product = await lookupProductByBarcode(trimmed)
+    } catch (err) {
+      if (requestId !== requestRef.current) return
+      const message = err instanceof Error && err.message ? err.message : 'No se pudo consultar el catálogo.'
+      setLookup({ state: 'error', code: trimmed, message })
+      return
+    }
     if (requestId !== requestRef.current) return
     setLookup(product ? { state: 'found', product } : { state: 'notFound', code: trimmed })
   }, [])
@@ -145,6 +154,22 @@ export function SaleScannerView({
                 <div className="reading__actions">
                   <button type="button" className="btn btn--ghost" onClick={handleDiscard}>
                     Entendido
+                  </button>
+                </div>
+              </>
+            )}
+
+            {lookup.state === 'error' && (
+              <>
+                <p className="reading__eyebrow">Sin conexión</p>
+                <p className="reading__code">{lookup.code}</p>
+                <p className="reading__placeholder">{lookup.message}</p>
+                <div className="reading__actions">
+                  <button type="button" className="btn btn--ghost" onClick={handleDiscard}>
+                    Cancelar
+                  </button>
+                  <button type="button" className="btn btn--primary reading__ok" onClick={() => void resolveCode(lookup.code)}>
+                    Reintentar
                   </button>
                 </div>
               </>

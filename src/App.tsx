@@ -4,10 +4,12 @@ import { MainMenu, type ModuleId } from './components/MainMenu'
 import { SaleModule } from './components/SaleModule'
 import { StockModule } from './components/StockModule'
 import { WelcomeScreen } from './components/WelcomeScreen'
+import { useOfflineSync } from './hooks/useOfflineSync'
 import { useOnboarding } from './hooks/useOnboarding'
 
 export default function App() {
   const { onboarded, completeOnboarding } = useOnboarding()
+  useOfflineSync()
   const [activeModule, setActiveModule] = useState<ModuleId | null>(null)
 
   const closeModule = useCallback(() => setActiveModule(null), [])

@@ -10,7 +10,6 @@ type SaleDetailModalProps = {
 const STATUS_LABEL: Record<SaleMovement['status'], string> = {
   queued: 'Pendiente de sincronizar',
   synced: 'Sincronizada',
-  demo: 'Dato de ejemplo',
 }
 
 export function SaleDetailModal({ sale, onClose }: SaleDetailModalProps) {

@@ -3,9 +3,10 @@
 # deploy-azure.sh — Build + Zip Deploy de La Galera (React + Vite + PWA)
 # hacia Azure App Service Linux "la-galera" mediante Kudu (/api/zipdeploy).
 #
-# El ZIP contiene: package.json + server.cjs (desde deploy/) y dist/.
+# El ZIP contiene: package.json + server.cjs + api.cjs + db.cjs (desde deploy/),
+# node_modules/ de producción (express, mssql, dotenv) y dist/.
 # App Service Linux (stack Node) ejecuta `npm start` => node server.cjs,
-# que sirve dist/ con fallback SPA y headers de cache para el Service Worker.
+# que expone la API /api/* sobre Azure SQL y sirve dist/ con fallback SPA.
 #
 # Uso:
 #   ./deploy-azure.sh                  # build limpio + deploy
@@ -16,6 +17,10 @@
 #   1. Variables de entorno AZURE_DEPLOY_USER / AZURE_DEPLOY_PASS
 #   2. Archivo .env.deploy (ignorado por git) con esas dos variables
 #   3. Archivo *.PublishSettings.xml / .txt en la raíz (ignorado por git)
+#
+# Configuración SQL (SQL_SERVER, SQL_DATABASE, SQL_USER, SQL_PASSWORD): App Settings
+# del App Service (portal / az). En local se leen de .env (ignorado por git).
+# Nunca viajan dentro del ZIP ni al frontend.
 # =============================================================================
 set -euo pipefail
 
@@ -114,22 +119,31 @@ else
   warn "--skip-build: se reutiliza $DIST_DIR/ existente"
 fi
 
-[[ -f "$DIST_DIR/index.html" ]]        || die "No existe $DIST_DIR/index.html. El build falló o está incompleto."
-[[ -f "$RUNTIME_DIR/server.cjs" ]]     || die "Falta $RUNTIME_DIR/server.cjs (servidor estático para App Service Linux)."
-[[ -f "$RUNTIME_DIR/package.json" ]]   || die "Falta $RUNTIME_DIR/package.json (define 'npm start' para App Service Linux)."
-[[ -f "$DIST_DIR/sw.js" ]]             || warn "No se encontró $DIST_DIR/sw.js; la PWA no tendrá Service Worker."
-node --check "$RUNTIME_DIR/server.cjs" || die "$RUNTIME_DIR/server.cjs tiene errores de sintaxis."
+[[ -f "$DIST_DIR/index.html" ]]          || die "No existe $DIST_DIR/index.html. El build falló o está incompleto."
+[[ -f "$RUNTIME_DIR/server.cjs" ]]       || die "Falta $RUNTIME_DIR/server.cjs (servidor para App Service Linux)."
+[[ -f "$RUNTIME_DIR/api.cjs" ]]          || die "Falta $RUNTIME_DIR/api.cjs (API REST sobre Azure SQL)."
+[[ -f "$RUNTIME_DIR/db.cjs" ]]           || die "Falta $RUNTIME_DIR/db.cjs (pool de conexión mssql)."
+[[ -f "$RUNTIME_DIR/package.json" ]]     || die "Falta $RUNTIME_DIR/package.json (define 'npm start' y dependencias)."
+[[ -f "$RUNTIME_DIR/package-lock.json" ]] || die "Falta $RUNTIME_DIR/package-lock.json (ejecutá: cd deploy && npm install --package-lock-only)."
+[[ -f "$DIST_DIR/sw.js" ]]               || warn "No se encontró $DIST_DIR/sw.js; la PWA no tendrá Service Worker."
+for f in server.cjs api.cjs db.cjs; do
+  node --check "$RUNTIME_DIR/$f" || die "$RUNTIME_DIR/$f tiene errores de sintaxis."
+done
 ok "Build verificado"
 
 # ----------------------------------------------------------------------------
-# 3. Empaquetado: raíz del ZIP = package.json + server.cjs + dist/
-#    (sin node_modules ni fuentes; el runtime no tiene dependencias)
+# 3. Empaquetado: raíz del ZIP = package.json + *.cjs + node_modules (prod) + dist/
+#    Se instalan las dependencias de producción en el stage para no depender
+#    del build remoto (Oryx) de App Service.
 # ----------------------------------------------------------------------------
 log "Generando $ZIP_FILE"
 rm -rf "$ZIP_FILE" "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
-cp "$RUNTIME_DIR/server.cjs" "$RUNTIME_DIR/package.json" "$STAGE_DIR/"
+cp "$RUNTIME_DIR/server.cjs" "$RUNTIME_DIR/api.cjs" "$RUNTIME_DIR/db.cjs" \
+   "$RUNTIME_DIR/package.json" "$RUNTIME_DIR/package-lock.json" "$STAGE_DIR/"
 cp -R "$DIST_DIR" "$STAGE_DIR/dist"
+log "Instalando dependencias de producción del runtime (express, mssql, dotenv)"
+( cd "$STAGE_DIR" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error )
 ( cd "$STAGE_DIR" && zip -q -r -X "../$ZIP_FILE" . -x '*.map' '.DS_Store' )
 rm -rf "$STAGE_DIR"
 ok "$ZIP_FILE listo ($(du -h "$ZIP_FILE" | cut -f1))"
@@ -141,15 +155,26 @@ if (( DRY_RUN == 1 )); then
 fi
 
 # ----------------------------------------------------------------------------
-# 4. Zip Deploy vía Kudu
+# 4. Credenciales Kudu (netrc temporal para no exponerlas en `ps`)
 # ----------------------------------------------------------------------------
-log "Subiendo a $APP_NAME ($SCM_URL/api/zipdeploy)"
-# Las credenciales van por un archivo temporal de curl para no exponerlas en `ps`.
 NETRC_TMP="$(mktemp)"
 chmod 600 "$NETRC_TMP"
 printf 'machine %s login %s password %s\n' \
   "${SCM_URL#https://}" "$AZURE_DEPLOY_USER" "$AZURE_DEPLOY_PASS" > "$NETRC_TMP"
 trap 'rm -rf "$ZIP_FILE" "$STAGE_DIR" "$NETRC_TMP"' EXIT
+
+# ----------------------------------------------------------------------------
+# 4b. Variables SQL_* (SQL_SERVER, SQL_DATABASE, SQL_USER, SQL_PASSWORD)
+#     Se configuran como App Settings en el portal / az (NO viajan en el ZIP):
+#       az webapp config appsettings set -g <RG> -n la-galera --settings \
+#         SQL_SERVER=... SQL_DATABASE=... SQL_USER=... SQL_PASSWORD=...
+#     Kudu no puede escribir App Settings, por eso este script no lo intenta.
+# ----------------------------------------------------------------------------
+
+# ----------------------------------------------------------------------------
+# 5. Zip Deploy vía Kudu
+# ----------------------------------------------------------------------------
+log "Subiendo a $APP_NAME ($SCM_URL/api/zipdeploy)"
 
 HTTP_CODE="$(curl --fail --silent --show-error \
   --netrc-file "$NETRC_TMP" \
@@ -162,7 +187,7 @@ HTTP_CODE="$(curl --fail --silent --show-error \
 ok "Kudu respondió HTTP $HTTP_CODE — deploy aceptado"
 
 # ----------------------------------------------------------------------------
-# 5. Verificación (el contenedor Linux puede tardar 20-60 s en reiniciar;
+# 6. Verificación (el contenedor Linux puede tardar 20-60 s en reiniciar;
 #    mientras tanto puede seguir respondiendo 200 la versión anterior)
 # ----------------------------------------------------------------------------
 log "Verificando $SITE_URL"
@@ -179,6 +204,14 @@ done
 if [[ "$STATUS" == "200" ]]; then
   curl -sI --max-time 30 "$SITE_URL" | head -n 15
   ok "Sitio respondiendo con HTTP $STATUS desde la nueva versión"
+  log "Verificando API $SITE_URL/api/health (la DB serverless puede tardar en despertar)"
+  HEALTH="$(curl -s --max-time 90 "$SITE_URL/api/health" || echo '{"ok":false}')"
+  echo "  $HEALTH"
+  if grep -q '"ok":true' <<<"$HEALTH"; then
+    ok "API conectada a Azure SQL"
+  else
+    warn "La API no pudo conectarse a Azure SQL. Revisá los App Settings SQL_SERVER/SQL_DATABASE/SQL_USER/SQL_PASSWORD y el firewall del servidor SQL ('Permitir que los servicios de Azure accedan')."
+  fi
 elif [[ "$STATUS" == "000" ]]; then
   warn "No se pudo alcanzar $SITE_URL desde esta máquina (¿red restringida?). Verificalo en el navegador."
 else

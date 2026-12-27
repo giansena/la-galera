@@ -455,7 +455,8 @@
   box-shadow: var(--shadow-lg);
 }
 
-.reading--notFound {
+.reading--notFound,
+.reading--error {
   border-color: #d9a5a5;
 }
 

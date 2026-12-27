@@ -68,12 +68,12 @@ export function SaleSummaryView({
           <section className="card summary__done" role="status">
             <span className="summary__check" aria-hidden="true" />
             <p className="summary__eyebrow">Venta número</p>
-            <p className="summary__id">{submission.draftId}</p>
+            <p className="summary__id">{submission.queued ? submission.draftId : `#${submission.saleId}`}</p>
             <p className="summary__done-total">{formatCurrency(submission.total)}</p>
             <p className="summary__note">
               {submission.queued
-                ? `Guardado localmente (${submission.saleId}). Se sincronizará con la base de datos.`
-                : `Registrado con ID ${submission.saleId}.`}
+                ? `Sin conexión: guardada localmente (${submission.saleId}). Se enviará a la base de datos al recuperar la señal.`
+                : `Registrada en la base de datos con ID ${submission.saleId}.`}
             </p>
             <div className="summary__done-actions">
               <button type="button" className="btn btn--ghost" onClick={onBackToMenu}>
@@ -98,7 +98,7 @@ export function SaleSummaryView({
           Volver
         </button>
         <h1 className="header__title">
-          Venta número <span className="header__id">{saleDraftId}</span>
+          Borrador <span className="header__id">{saleDraftId}</span>
         </h1>
         <span className="header__spacer" aria-hidden="true" />
       </header>

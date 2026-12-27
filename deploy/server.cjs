@@ -1,15 +1,29 @@
 'use strict';
-// Servidor estático mínimo (sin dependencias) para La Galera en Azure App Service Linux.
-// - Sirve ./dist
-// - Fallback SPA a index.html para rutas sin extensión
-// - Cache-Control correcto para Service Worker / manifest / assets con hash
-// - gzip al vuelo para texto
-// Azure inyecta PORT; localmente usa 8080.
+// Servidor de La Galera para Azure App Service Linux (Node 24).
+// - /api/*  → API REST (Express) conectada a Azure SQL (ver api.cjs / db.cjs)
+// - resto   → PWA estática desde ./dist con fallback SPA, headers de cache
+//             para Service Worker / manifest / assets con hash y gzip al vuelo.
+// Azure inyecta PORT; localmente usa 8080. Variables SQL_* desde App Settings o .env.
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+
+try {
+  // En producción las variables vienen de los App Settings (process.env); en local, de .env
+  // (raíz del repo o junto al server). dotenv nunca pisa variables ya definidas.
+  const dotenv = require('dotenv');
+  for (const file of [path.resolve(__dirname, '..', '.env'), path.resolve(__dirname, '.env')]) {
+    if (fs.existsSync(file)) dotenv.config({ path: file, quiet: true });
+  }
+} catch {
+  // dotenv es opcional
+}
+
+const express = require('express');
+const api = require('./api.cjs');
+const { closePool } = require('./db.cjs');
 
 const PORT = Number(process.env.PORT) || 8080;
 const ROOT = path.resolve(__dirname, 'dist');
@@ -76,7 +90,7 @@ function send(req, res, filePath, urlPath, status = 200) {
   }
 }
 
-const server = http.createServer((req, res) => {
+function serveStatic(req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { Allow: 'GET, HEAD' });
     return res.end();
@@ -107,13 +121,25 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end('Not Found');
   });
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
 });
+app.use('/api', api);
+app.use(serveStatic);
+
+const server = http.createServer(app);
 
 server.listen(PORT, () => {
-  console.log(`La Galera sirviendo ${ROOT} en puerto ${PORT}`);
+  console.log(`La Galera: API /api + estáticos ${ROOT} en puerto ${PORT}`);
 });
 
 // Cierre limpio cuando App Service reinicia el contenedor
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => server.close(() => process.exit(0)));
+  process.on(sig, () => server.close(() => closePool().finally(() => process.exit(0))));
 }
